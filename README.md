@@ -15,10 +15,11 @@
 ```text
 exam-prep/
 ├── README.md
-├── pyproject.toml                   # Python 包配置（待原型实现阶段补入）
+├── pyproject.toml                   # Python 包配置（零第三方依赖）
 ├── src/exam_prep/                   # `prep` CLI 源码（db.py / derive.py / cli.py）
-├── scripts/                         # 可选辅助脚本（如 MinerU API 调用）
-├── tests/                           # 状态机反例与门禁单元测试
+├── scripts/                         # 可选辅助脚本（如 MinerU v4 API 转 Markdown）
+│   └── mineru_convert.py
+├── tests/                           # 状态机、门禁与辅助脚本单元测试
 ├── docs/                            # 工程设计、工具选型与路线图
 │   ├── cli-and-db-design.md
 │   ├── tooling-and-mineru.md
@@ -57,4 +58,4 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 ## 当前状态
 
-`prep` CLI 原型（SQLite 五表、严格时序派生引擎、3 条门禁与 15 项单元测试）及 `skills/exam-prep/` 已完成实现并验证通过；详见 `docs/roadmap.md`。
+`prep` CLI 原型（SQLite 五表、严格时序派生引擎与 3 条门禁）、可选辅助脚本 `scripts/mineru_convert.py`（MinerU 云端 API v4 转换与页码锚点）及 `skills/exam-prep/` 已完成实现并纳入单元测试；详见 `docs/roadmap.md`。
