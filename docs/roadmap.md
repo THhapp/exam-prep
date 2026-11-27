@@ -10,7 +10,7 @@
 
 - [x] **实现 `prep` CLI 原型（`src/exam_prep/` ＋ `tests/`）**：已通过 `codex-cli`（`gpt-6.2-sol` / `high`）实现 `db.py`、`derive.py`、`cli.py` 与 `tests/test_derive.py`，完成人工审码纠偏与 15 项单元测试及可编辑安装验证。
 
-- [x] **实现可选辅助脚本 `scripts/mineru_convert.py`**：已通过 `codex-cli`（`gpt-6.2-sol` / `high`）基于 MinerU 官方云端 API v4 实现批量本地文档转换与页码锚点渲染，补齐 `list`/`code` 块解析与单元测试，并完成真实 API 申请上传、OSS 裸 `PUT` 与任务轮询实测（待本机代理放行 `openxlab.org.cn` 直连后复验结果 ZIP 下载）。
+- [x] **实现可选辅助脚本 `scripts/mineru_convert.py`**：已通过 `codex-cli`（`gpt-6.2-sol` / `high`）基于 MinerU 官方云端 API v4 实现批量本地文档转换与页码锚点渲染，补齐 `list`/`code` 块解析与 14 项单元测试，并完成真实 17 页课件 PDF 端到端全链路实测（申请上传、OSS 裸 `PUT`、轮询、ZIP 下载、页码锚点与切图导出全通）。
 
 ## 下一步计划
 
