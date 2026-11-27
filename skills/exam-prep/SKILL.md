@@ -47,16 +47,44 @@ description: >-
 
 ## `prep` CLI 精确命令速查
 
-所有读写操作统一通过 `prep --db <course_dir>/prep.db <subcommand>` 执行（报错即止，根据提示自纠）：
+所有读写操作统一通过 `prep --db <course_dir>/prep.db <subcommand>` 执行（报错即 `exit 1`，按提示自纠）：
 
-- **初始化与材料**：`init` ｜ `manifest add|list|update`
-- **知识总表**：`topic upsert` ｜ `topic import`
-- **渐进读取**：`overview` ｜ `inspect --ch <ch> [--only todo|core] [--output <tmp_file>]`
-- **轮次与证据**：`round open` ｜ `round set-q`（单题级：`待作答/已作答/交白卷/未触达/已改阅读`）｜ `log add`（6 参数：`round_q`、`topic_id`、`role(主/辅)`、`q_form(辨认/手写)`、`result(5选1)`、`note`）｜ `log mark-typo` ｜ `round close`（结案门禁：每道已作答/交白卷题均须已落盘至少 1 条 Log）
-- **状态与线索**：`status set` ｜ `clue add` ｜ `profile set`
+```text
+init
+manifest add --doc-id ID --path PATH --format {pdf,md,docx,img,audio,other}
+             --layer {原件,粗加工稿} --role ROLE --tier {必查,按需} --state STATE
+             [--coverage TEXT] [--paired-doc-ids JSON] [--extraction-risk TEXT]
+manifest list [--output PATH]
+manifest update --doc-id ID [...可选更新字段]
+
+topic upsert --topic-id ID [--chapter CH] [--title TEXT] [--slide-ref TEXT]
+             [--exam-priority {核心重点,一般必考,可能考,了解,明确不考}]
+             [--scope-unverified {0,1}] [--target-level {辨认,手写输出}]
+             [--acceptance-note TEXT] [--evidence-sources JSON]
+             [--conflict-note TEXT] [--course-conventions TEXT] [--refs TEXT]
+topic import PATH                                 # 读取 UTF-8 JSON 对象数组
+
+overview [--output PATH]
+inspect [--ch CH] [--topic ID] [--only {todo,core}] [--output PATH]
+
+round open --round ID --question Q1 [--question Q2 ...] [--source-ref TEXT]
+round set-q --round ID --question ID --state {待作答,已作答,交白卷,未触达,已改阅读} [--source-ref TEXT]
+round close --round ID                            # 结案门禁：已作答/交白卷题均须已落盘 Log
+
+log add --round ID --question ID --topic ID --role {主,辅} --form {辨认,手写}
+        --result {独立全对,受提示完成,猜对或有疑,错或部分错,未触达} [--note TEXT]
+log mark-typo --log-id INT --reason TEXT          # 降权不抹除原始错因统计
+
+status set [--target-standard TEXT] [--exam-date DATE] [--remaining-budget TEXT]
+           [--current-stage TEXT] [--learner-scope-directives TEXT]
+           [--next-action TEXT] [--chapter CH --chapter-note TEXT]
+clue add --clue-id ID --source {一手薄弱清单,摸底大题思路自评,粗加工手写笔记}
+         --chapter CH --detail TEXT [--topic ID]
+profile set --note TEXT [--note TEXT ...]         # 1～5 条非空活跃复习画像
+```
 
 ### 证据判定与派生口径要点（由 CLI 确定性计算）
-- `result` 5 选 1：`独立全对` / `受提示完成`（不升级不覆缺） / `猜对或有疑`（不升级不覆缺） / `错或部分错`（**审题后不会放弃/交白卷必须记此项**，触发立即降级与连胜归零） / `未触达`（不入证）。
-- 综合大题凡构成独立得分步骤均允许标多个 `主` 点；`辅` 点错照降级（连续 2 次独立 `辅` 点全对可恢复），`辅` 点对不触发正常升级。
+- `result` 5 选 1：`独立全对` / `受提示完成`（不升级不覆缺） / `猜对或有疑`（不升级不覆缺） / `错或部分错`（**审题后不会放弃/交白卷必须记此项**，触发立即降级与连胜归零） / `未触达`（不入证，不消项诊断线索）。
+- 综合大题凡构成独立得分步骤均允许标多个 `主` 点；`辅` 点错照降级（连续 2 次独立 `辅` 点全对可恢复原态与有效轮次），`辅` 点对不触发正常升级。
 - 对外「已达标」：`手写输出` 类至少 1 次主考点无提示 `独立全对`；`辨认` 类至少 **2 轮不同易混点无猜测 `独立全对`**；后续一旦再出错立刻降回「待攻克」。
 - 事后确认笔误统一用 `log mark-typo`（降权不抹除原始错因统计），不另设手工状态覆写。

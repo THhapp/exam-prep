@@ -32,6 +32,21 @@ exam-prep/
             └── post-exam-review.md
 ```
 
+## 安装与测试
+
+要求 Python `>=3.11`（纯标准库，零运行时依赖）：
+
+```bash
+# 使用 uv 全局安装可编辑 CLI（推荐）
+uv tool install --editable .
+
+# 或使用 pip 本地安装
+pip install -e .
+
+# 运行单元测试
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
+
 ## Skill 挂载方式（兼容主流 Agent 工具）
 
 `skills/exam-prep/` 遵循开放 Agent Skills 规范，可按所用工具复制或软链至对应目录：
@@ -42,4 +57,4 @@ exam-prep/
 
 ## 当前状态
 
-方法论设计、SQLite 五表与 CLI 规格、出题工序与 Skill 文档已完成定型，即将进入 `src/exam_prep/` 原型实现与单元测试验证。详见 `docs/roadmap.md`。
+`prep` CLI 原型（SQLite 五表、严格时序派生引擎、3 条门禁与 15 项单元测试）及 `skills/exam-prep/` 已完成实现并验证通过；详见 `docs/roadmap.md`。
