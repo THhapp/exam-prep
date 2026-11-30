@@ -11,10 +11,11 @@
 - [x] **实现 `prep` CLI 原型（`src/exam_prep/` ＋ `tests/`）**：已通过 `codex-cli`（`gpt-6.2-sol` / `high`）实现 `db.py`、`derive.py`、`cli.py` 与 `tests/test_derive.py`，完成人工审码纠偏与 15 项单元测试及可编辑安装验证。
 
 - [x] **实现可选辅助脚本 `scripts/mineru_convert.py`**：已通过 `codex-cli`（`gpt-6.2-sol` / `high`）基于 MinerU 官方云端 API v4 实现批量本地文档转换与页码锚点渲染，补齐 `list`/`code` 块解析与 14 项单元测试，并完成真实 17 页课件 PDF 端到端全链路实测（申请上传、OSS 裸 `PUT`、轮询、ZIP 下载、页码锚点与切图导出全通）。
+- [x] **对齐三层隔离目录契约**：明确课程目录人读层、只读 `raw/` 原始底座与按需 `_agent/prep/` 工作层（`prep init` 自动创建父目录，`manifest.path` 相对课程根目录防归档失效），并纳入平时已有笔记与实验过程笔记的接入边界。
 
 ## 下一步计划
 
-- [ ] **挂载并实测 `skills/exam-prep`**：将 Skill 联接至本机 Agent 全局目录，结合单章历史真实样本做自然语言端到端实测。
+- [ ] **单章自然语言端到端实测**：通过已挂载的 `skills/exam-prep`，结合单章历史真实样本走通冷启动建表、出题与交卷闭环。
 - [ ] **后续低优先项**：
   - 按需实现 `prep export --view learner`（后台自动提取全课程完整表）；
   - 结合后续实战课程考后四维复盘，进一步细化学习者交付零检索负担排版细节。

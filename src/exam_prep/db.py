@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 
 
 MANIFEST_FORMATS = ("pdf", "md", "docx", "img", "audio", "other")
@@ -128,6 +129,7 @@ def connect(path):
 
 
 def initialize(path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as conn, conn:
         conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
 

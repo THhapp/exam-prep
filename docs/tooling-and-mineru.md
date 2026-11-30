@@ -13,12 +13,12 @@
   - **认证方式**：仅从环境变量 `MINERU_API_KEY` 读取（严禁通过命令行参数传入或写入仓库）。
   - **常用用法**：
     ```bash
-    # PowerShell
+    # PowerShell（输出至课程 Agent 工作层，严禁写回只读 raw/）
     $env:MINERU_API_KEY = "<your-mineru-api-key>"
-    python scripts/mineru_convert.py path/to/slides.pdf --out-dir path/to/out
+    python scripts/mineru_convert.py path/to/raw/slides.pdf --out-dir path/to/_agent/prep/parsed
 
-    # 扫描版开启 OCR，并按需导出切图与原始结果压缩包
-    python scripts/mineru_convert.py scan.pdf --out-dir path/to/out --ocr --save-images --keep-zip
+    # 扫描版开启 OCR，并按需导出切图与原始结果压缩包（日常同步库默认不加 --save-images 以控制体积）
+    python scripts/mineru_convert.py scan.pdf --out-dir path/to/_agent/prep/parsed --ocr --save-images --keep-zip
     ```
   - **常用参数**：`--out-dir DIR`（必填）、`--model {vlm,pipeline}`（默认 `vlm`）、`--ocr`、`--save-images`（导出至 `<stem>_images/` 并重写链接）、`--keep-zip`、`--poll-interval`（默认 `5` 秒）、`--timeout`（默认 `600` 秒）。
   - **网络排查提示**：若步骤 1～3（申请上传 URL、上传、轮询）正常，但在下载结果包阶段报 `SSL: UNEXPECTED_EOF_WHILE_READING`，通常是本机代理 / TUN 将 MinerU 结果 CDN（`cdn-mineru.openxlab.org.cn`）分流到了海外节点，在代理规则中为 `openxlab.org.cn` 与 `mineru.net` 添加 `DIRECT` 直连规则即可。
@@ -30,7 +30,7 @@
 ### 2. 前置「粗加工」衔接（零本地 ASR 开发）
 - 不搭建本地语音转文字（ASR）工具链；学习者可直接提供由外部工具提取、可能含识别误差的划重点转写文本，由主 agent 对照原课件与总复习校偏后归入「范围口令（粗加工稿）」。
 - 零代码顺手约定：
-  - 粗稿尽量与原件同目录或同名加后缀，便于 `manifest` 自动配对；
+  - 所有自动生成的粗稿统一落在单元 Agent 工作层（如 `_agent/prep/parsed/` 或同层 `_agent/*/`），保持与原件同名便于 `manifest.paired_doc_ids` 配对，**严禁写回只读 `raw/`**；
   - 使用廉价模型粗加工手写笔记/扫描照片时，顺手附一句提示词：**“保留原页码；看不清的字迹、图表或公式严禁脑补，直接标 `[存疑]`”**。
 
 ### 3. 发题前确定性验算（零额外框架）

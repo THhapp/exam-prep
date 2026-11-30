@@ -25,14 +25,14 @@ tests/
 
 ---
 
-## 二、单文件 SQLite 五表结构（每门课一个 `prep.db`）
+## 二、单文件 SQLite 五表结构（每门课一个 `_agent/prep/prep.db`）
 
-### 1. `manifest`（`raw/` 异构材料清单）
+### 1. `manifest`（课程异构材料清单）
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `doc_id` | TEXT PK | 简短唯一标识（如 `ch6-1`、`hw-2026`、`exam-2022`） |
-| `path` | TEXT NOT NULL | 相对课程目录的路径 |
+| `path` | TEXT NOT NULL | 相对课程根目录 `<course_dir>` 的路径（如 `raw/课件/ch6.pdf`、`_agent/prep/parsed/ch6.md`），整包归档不失效 |
 | `format` | TEXT NOT NULL | `pdf` / `md` / `docx` / `img` / `audio` / `other` |
 | `layer` | TEXT NOT NULL | `原件` / `粗加工稿` |
 | `role` | TEXT NOT NULL | 6 类之一：`课程主线` / `范围口令` / `校内真题样卷` / `作业与题源` / `学习者一手材料` / `额外外部参考` |
@@ -90,7 +90,7 @@ tests/
 
 不存手工覆盖率，不设 `overrides`（一切纠错统一走 `evidence_log` 的 `mark-typo`）：
 
-- **`course_meta`（键值或单行）**：`target_standard`（默认 `高标准全覆盖` 及学习者具体目标）、`exam_date`、`remaining_budget`、`current_stage`、`learner_scope_directives`（学习者本人明确提出的范围放弃或切速读指令；为空即锁死默认高标准）、`profile_notes`（3～5 条活跃复习画像，JSON 数组）、`next_action`。
+- **`course_meta`（键值或单行）**：`target_standard`（默认 `高标准全覆盖` 及学习者具体目标）、`exam_date`、`remaining_budget`、`current_stage`、`learner_scope_directives`（学习者本人明确提出的范围放弃或切速读指令；为空即锁死默认高标准）、`profile_notes`（1～5 条活跃复习画像，JSON 数组）、`next_action`。
 - **`chapter_notes`（保留旧章不覆盖）**：`chapter` PK、`note`（仅存不可派生的人工标记，如确认跳过/已读备注）、`updated_at`。
 - **`diagnostic_clues`（初始诊断线索，严禁混入 `evidence_log`）**：`clue_id` PK、`source`（`一手薄弱清单` / `摸底大题思路自评` / `粗加工手写笔记`）、`topic_id`（可空）、`chapter`、`detail`、`resolved`（`0/1`，一旦对应 `topic_id` 在 `evidence_log` 出现 `role='主'` 或有效 `错或部分错` 记录，自动置 `1` 消项）。
 
@@ -122,11 +122,11 @@ tests/
 
 ## 四、CLI 命令接口与 3 条门禁（`cli.py`）
 
-统一入口：`prep --db <course_dir>/prep.db <subcommand>`。可能输出较多行的查询命令（如 `inspect`）支持可选 `--output <path>` 写文件（临时文件须指向系统临时目录），不做静默截断。
+统一入口：`prep --db <course_dir>/_agent/prep/prep.db <subcommand>`（默认落于课程 Agent 工作层，若宿主仓库另有约定则从之）。可能输出较多行的查询命令（如 `inspect`）支持可选 `--output <path>` 写文件（临时文件须指向系统临时目录），不做静默截断。
 
 | 命令分组 | 典型用法 | 职责 |
 | --- | --- | --- |
-| **1. 初始化与材料** | `init` / `manifest add\|list\|update` | 建表；登记或查询 `raw/` 角色、配对与 `extraction_risk` |
+| **1. 初始化与材料** | `init` / `manifest add\|list\|update` | 建表；登记或查询只读 `raw/` 原件、`_agent/` 粗加工稿与配对关系及 `extraction_risk` |
 | **2. 知识总表** | `topic upsert` / `topic import` | 写入或批量导入知识点，强校验枚举 |
 | **3. 渐进式读取** | `overview` | **第 1 层**：输出目标与时间（顶部固定打印高标准红线）、未消项线索、活跃复习画像、各章「已达标 / 待攻克」统计与近期笔误频次 |
 | | `inspect --ch <ch> [--only todo\|core] [--output <path>]` | **第 2 层**：返回完整防幻觉上下文（本校口径、验收要点、多源依据、内部精细状态、最近 Log 与高失真提醒） |

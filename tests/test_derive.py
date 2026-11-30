@@ -124,6 +124,14 @@ class CliTests(unittest.TestCase):
             "--role", role, "--form", "手写", "--result", result, "--note", note,
         )
 
+    def test_init_creates_missing_database_parent_directories(self):
+        self.db_path = self.folder / "course" / "_agent" / "prep" / "prep.db"
+        self.assertIn("请先运行", self.run_prep("overview", code=1))
+        self.assertFalse((self.folder / "course").exists())
+        self.run_prep("init")
+        self.assertTrue(self.db_path.is_file())
+        self.assertIn("高标准全覆盖", self.run_prep("overview"))
+
     def test_diagnostic_clues_resolve_for_main_or_wrong_evidence(self):
         for topic, clue in (("6.1", "clue-main"), ("6.2", "clue-wrong")):
             self.add_topic(topic)
