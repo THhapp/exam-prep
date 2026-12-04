@@ -12,6 +12,7 @@ dist/
 .mypy_cache/
 
 # Local data & secrets
+.local/
 *.db
 *.sqlite
 *.sqlite3
