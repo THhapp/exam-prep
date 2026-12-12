@@ -8,6 +8,11 @@ from .derive import FAIL, FORMS
 CAUSES = "概念遗忘 原理误区 方法盲区 计算与审题失误 归因待查"
 
 
+def can_reveal(grades):
+    """Only settled judgements can disclose the solution and free-text notes."""
+    return bool(grades) and all(j["disposition"] == "有效" for j in grades)
+
+
 def paper(r, responses=None, grades=()):
     lines = []
     for n, q in enumerate(r["questions"], 1):
@@ -22,17 +27,15 @@ def paper(r, responses=None, grades=()):
             lines.append(f"**({i})** {p['prompt']}")
             if complete:
                 a = responses[p["key"]]
+                selected = [j for j in grades if j["part"] == p["key"]]
+                reveal = can_reveal(selected)
                 notes = [
-                    j.get("note", j.get("result", j["disposition"]))
-                    for j in grades
-                    if j["part"] == p["key"]
+                    j["note"]
+                    if reveal and j.get("note")
+                    else j.get("result", j["disposition"])
+                    for j in selected
                 ]
-                verdicts = [j["disposition"] for j in grades if j["part"] == p["key"]]
-                solution = (
-                    p["private"]["answer"]
-                    if "有效" in verdicts and "待复核" not in verdicts
-                    else "暂不判定"
-                )
+                solution = p["private"]["answer"] if reveal else "暂不判定"
                 cells = [a.get("answer", a["state"]), solution, "、".join(notes)]
                 lines.append(
                     "|你的作答|正确答案|核对|\n|---|---|---|\n|"

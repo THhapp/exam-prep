@@ -1,0 +1,84 @@
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>@@title@@ · @@number@@</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#202f42;background:#f4f6f8;font:16px/1.8 system-ui,"Microsoft YaHei",sans-serif;--accent:#006959}
+header{background:white;border-bottom:1px solid #dde3e6;position:sticky;top:0;z-index:2}
+.bar,main{max-width:85rem;margin:auto;display:flex;gap:1.5rem;padding:1rem 2rem}
+.bar{align-items:center;flex-wrap:wrap;gap:.65rem}.bar strong{font-size:1.15rem;margin-right:auto}
+em{font-style:normal;background:#e0f3ee;color:var(--accent);padding:.15rem .65rem;border-radius:6px;font-weight:bold}
+button,select{cursor:pointer;background:white;color:inherit;border:1px solid #ccd6dd;padding:.55rem .9rem;border-radius:7px;font:inherit;line-height:1.35}
+button:hover,a:hover,a.active{background:#e1f2ee;color:var(--accent)}
+#print{background:var(--accent);color:white;border:none}
+main{align-items:flex-start;padding-top:2rem}nav{width:11rem;flex:none;position:sticky;top:7rem;max-height:78vh;overflow:auto}nav summary,small{color:#566678;font-size:.85rem;font-weight:600}
+a{display:block;text-decoration:none;color:inherit;font-weight:600;padding:.35rem .6rem;border-radius:5px}a.sub{font-size:.86rem;font-weight:400;padding-left:1rem}
+#sheet{flex:1;min-width:0;max-width:72rem}article{background:white;padding:2rem clamp(1rem,4vw,3.5rem);margin-bottom:1.5rem;border:1px solid #dee5ea;border-radius:12px}
+h2{font-size:1.32rem;margin:0 0 1rem;border-left:4px solid var(--accent);padding-left:.8rem}
+section{margin-top:1.5rem;border-top:1px solid #e4eaed;padding-top:1.25rem}
+section>b{float:left;color:var(--accent)}article,section,.figure{scroll-margin-top:7rem}
+.text{white-space:pre-wrap;overflow-wrap:anywhere;max-width:42em}pre,.wide,.math[data-block="1"]{display:block;overflow:auto;white-space:pre;margin:.6rem 0}
+pre,code{font: .94rem/1.6 Consolas,monospace;background:#eff3f7;padding:.1rem .3rem;border-radius:4px}pre{padding:1rem}
+table{border-collapse:collapse}th,td{padding:.4rem 1rem;border:1px solid #dbe2e7;text-align:left}th{background:#eff4f6}
+.figure{max-width:100%;padding:0;border:0;display:block;margin:1rem auto;cursor:zoom-in}img{display:block;max-width:100%;height:auto}dialog{max-width:96vw;max-height:92vh;border:0;border-radius:8px}dialog img{max-width:none}dialog button{position:sticky;top:0;left:0}dialog::backdrop{background:#102133ab}
+.assessment{clear:both;margin-top:1rem;padding:1rem 1.25rem;border-radius:8px;background:#eff8f5;color:var(--accent)}
+.error .assessment{background:#fff3ef}.error .assessment,.error .badge{color:#a03217}
+.review .assessment{background:#fff7e4}.review .assessment,.review .badge{color:#805200}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:1rem;color:#202f42;margin:.5rem 0}.pair>div{min-width:0}.pair>div+div{border-left:1px solid #cbd6d7;padding-left:1rem}
+summary{cursor:pointer}.plain :is(.assessment,.badge,select),.filtered .assessment,article.skip{display:none}
+@media(max-width:48rem){main{display:block;padding:.65rem}.bar{padding:.6rem;font-size:.8rem}.bar strong{width:100%}nav{position:static;width:100%;margin:.5rem 0}.pair{display:block}.pair>div+div{border:none;padding:0;margin-top:.7rem}article,section{scroll-margin-top:10rem}}
+@media print{body{background:white;font-size:11pt}nav,button:not(.figure),select,#empty,dialog{display:none!important}header{position:static}main,.bar,article.skip,body:not(.plain) .filtered .assessment{display:block}article,main{border:none;padding:0}pre,.wide,th,td{white-space:pre-wrap;overflow:visible;overflow-wrap:anywhere}h2,b{break-after:avoid}img,.pair{break-inside:avoid}.assessment{border:1px solid #aaa}.pair{display:block}.pair>div+div{border:none;padding:0}}
+</style></head><body>
+<header><div class="bar"><strong>@@title@@　@@number@@</strong><small>@@time@@</small><em>@@mode@@</em>@@controls@@<button id="print">打印完整@@mode@@</button></div></header>
+<main><nav><details open><summary>本卷题目</summary>@@nav@@</details></nav>
+<div id="sheet"><button hidden id="empty">无匹配小问 · 显示全部</button>@@content@@</div></main>
+<dialog><button>关闭</button><img alt="原尺寸题图"></dialog>
+@@math@@
+<script>
+const $=s=>document.querySelector(s), all=s=>Array.from(document.querySelectorAll(s));
+for(const node of all('.math')){
+ const raw=node.textContent;
+ try{katex.render(raw,node,{output:'mathml',displayMode:node.dataset.block==='1',trust:false,throwOnError:true})}
+ catch{node.textContent='公式原文：'+raw}
+}
+const menu=$('nav details'),pick=$('select'),toggle=$('#switcher'),zoom=$('dialog');
+if(innerWidth<768)menu.open=false;
+function filter(){
+ const v=pick.value;
+ for(const p of all('section'))p.classList.toggle('filtered',!!v&&!p.classList.contains(v));
+ for(const q of all('article'))q.classList.toggle('skip',!q.querySelector('section:not(.filtered)'));
+ $('#empty').hidden=!!$('section:not(.filtered)');
+}
+if(toggle){
+ pick.onchange=filter;
+ $('#empty').onclick=()=>{pick.value='';filter()};
+ toggle.onclick=()=>{
+ const q=all('article:not(.skip)').find(a=>a.getBoundingClientRect().bottom>120);
+ const plain=document.body.classList.toggle('plain');
+ pick.value='';filter();
+ $('em').textContent=plain?'试卷':'评阅';toggle.textContent=plain?'查看评阅':'查看试卷';
+ $('#print').textContent='打印完整'+$('em').textContent;
+ if(q)q.scrollIntoView()
+ };
+}
+for(const a of all('nav a'))a.onclick=()=>{
+ if(pick){pick.value='';filter()}
+ if(innerWidth<768)menu.open=false
+};
+function locate(){
+ const list=all('article:not(.skip)');
+ const q=list.find(a=>a.getBoundingClientRect().bottom>145);
+ for(const a of all('nav a:not(.sub)'))a.classList.toggle('active',q&&a.hash==='#'+q.id)
+}
+addEventListener('scroll',locate);locate();
+for(const link of all('a.repeat')){
+ const copy=document.querySelector(link.hash).cloneNode(true);
+ copy.removeAttribute('id');copy.firstChild.alt=link.textContent;
+ link.replaceWith(copy)
+}
+for(const b of all('.figure'))b.onclick=()=>{zoom.querySelector('img').src=b.firstChild.src;zoom.showModal()};
+zoom.querySelector('button').onclick=()=>zoom.close();
+$('#print').onclick=()=>window.print();
+let folded=[];
+onbeforeprint=()=>{folded=all('article details:not([open])');folded.forEach(d=>d.open=true)};
+onafterprint=()=>folded.forEach(d=>d.open=false);
+</script></body></html>

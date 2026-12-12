@@ -148,6 +148,8 @@ class Course(Store):
         if cmd in ("status set", "plan set", "course finish", "course reopen"):
             if cmd == "status set":
                 fields(x, "", "name phase date profile scene exam")
+                if "name" in x and not isinstance(x["name"], str):
+                    raise ValueError("课程名须为文本")
                 if x.get("date"):
                     date.fromisoformat(x["date"])
             elif cmd == "plan set":

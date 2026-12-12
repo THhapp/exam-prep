@@ -16,6 +16,9 @@ dist/
 *.db
 *.sqlite
 *.sqlite3
+_agent/prep/
+练习.html
+page.pending
 .env
 .env.*
 

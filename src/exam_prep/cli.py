@@ -8,11 +8,12 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
+from . import page
 from .db import Store, connect, dump
 from .derive import FORMS, coverage
 from .practice import CAUSES, Practice, paper
 
-WRITES = """init,status set,directive add,directive revoke,material import,material revise,material retire,
+WRITES = """init,page rebuild,status set,directive add,directive revoke,material import,material revise,material retire,
 clue import,clue resolve,catalog import,catalog link,catalog revise,claim import,plan set,
 round prepare,round publish,round confirm,attempt receive,round grade,round close,
 round cancel,review resolve,correct,course finish,course reopen""".replace(
@@ -160,6 +161,7 @@ def query(c, cmd, o):
             "course": c.info,
             "coverage": coverage(actions),
             "directives": [d for d in c.all("directive") if not d.get("revoked")],
+            "page": page.status(c),
             "latest": rounds[-1]["id"] if rounds else None,
             "next": [
                 "round sheet --attempt " + r["attempt"]
@@ -271,6 +273,7 @@ def run(c, cmd, o, x):
 
 
 HELP = {
+    "page rebuild": "按当前轮重建练习.html，不重复提交判读。",
     "init": "仅新库。prep --course-root . init",
     "status set": '课程元信息，可选 phase date profile scene exam name。{"phase":"首测"}',
     "material import": '批量材料。{"items":[{"role":"课件","path":"raw/a.pdf","segments":[{"locator":"p1"}]}]}。库外用 reference 替换 path，pairs 填已有材料 ID 数组。',
@@ -383,7 +386,7 @@ def main():
                 else Path(o.input).read_bytes()
             )
         write = cmd in WRITES
-        if o.input and (not write or cmd in ("init", "round publish")):
+        if o.input and (not write or cmd in ("init", "round publish", "page rebuild")):
             p.error("此命令不接收载荷")
         if o.close and cmd != "round grade" or o.publish and cmd != "round prepare":
             p.error("检查 --close 或 --publish")
@@ -397,7 +400,33 @@ def main():
                 Store(db).add("course", "c", {"name": root.name})
                 result = {"db": str(path)}
             else:
-                result = run(Practice(db, root), cmd, o, x)
+                c = Practice(db, root)
+                refresh = write and page.schedule(c, cmd, o, x)
+                result = {} if cmd == "page rebuild" else run(c, cmd, o, x)
+                if refresh:
+                    page.mark(c, cmd, result)
+                    db.commit()
+                    if not isinstance(result, dict):
+                        result = {"data": result}
+                    try:
+                        result["page"] = page.publish(c)
+                    except (ValueError, OSError) as exc:
+                        sys.stdout.reconfigure(encoding="utf8")
+                        print(
+                            dump(
+                                dict(
+                                    result,
+                                    committed=True,
+                                    page={"updated": False, "error": str(exc)},
+                                )
+                            )
+                        )
+                        p.exit(
+                            3,
+                            "已入库，页面未更新。请修复后执行 prep page rebuild · "
+                            + str(exc)
+                            + "\n",
+                        )
         out = (
             result
             if not write and isinstance(result, str) and not o.json

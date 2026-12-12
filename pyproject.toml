@@ -13,3 +13,6 @@ prep = "exam_prep.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+exam_prep = ["practice.html", "vendor/katex.min.js", "vendor/KaTeX-LICENSE.txt"]
