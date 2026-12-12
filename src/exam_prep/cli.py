@@ -1,400 +1,446 @@
-"""Command-line interface for agent-assisted exam preparation."""
+"""Local command line. Reads never create a database."""
 
 import argparse
 import json
-import re
 import sqlite3
 import sys
 from collections import Counter
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import db
-from .derive import MASTERED, TODO, derive_state
+from .db import Store, connect, dump
+from .derive import FORMS, coverage
+from .practice import CAUSES, Practice, paper
+
+WRITES = """init,status set,directive add,directive revoke,material import,material revise,material retire,
+clue import,clue resolve,catalog import,catalog link,catalog revise,claim import,plan set,
+round prepare,round publish,round confirm,attempt receive,round grade,round close,
+round cancel,review resolve,correct,course finish,course reopen""".replace(
+    "\n", ""
+).split(",")
+READS = """status show,material scan,material list,clue list,catalog show,claim list,
+scope show,scope diff,plan show,overview,inspect,coverage,gaps,round list,round show,
+round sheet,review list,history,resume,check,stats,export""".replace("\n", "").split(
+    ","
+)
 
 
-DEFAULT_RED_LINE = "[红线] 默认高标准全覆盖｜学习者未授权降标或放弃范围｜禁主动提切速读"
-RISK_WARNING = "[注意] 关联材料含未视觉复核的非纯文本高敏页"
-RECENT_LOG_LIMIT = 5
-RECENT_TYPO_DAYS = 7
-
-
-def json_text(value):
-    return json.dumps(value, ensure_ascii=False)
-
-
-def string_list(value):
-    try:
-        items = json.loads(value)
-    except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError("请提供 JSON 字符串数组") from exc
-    if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
-        raise argparse.ArgumentTypeError("请提供 JSON 字符串数组")
-    return items
-
-
-def fields_from_args(args, names):
-    return {name: getattr(args, name) for name in names if getattr(args, name) is not None}
-
-
-def manifest_write(conn, args):
-    names = db.MANIFEST_REQUIRED + db.MANIFEST_OPTIONAL
-    fields = fields_from_args(args, names)
-    if "paired_doc_ids" in fields:
-        fields["paired_doc_ids"] = json_text(fields["paired_doc_ids"])
-    if args.manifest_action == "add":
-        item = db.manifest_add(conn, args.doc_id, fields)
-    else:
-        item = db.manifest_update(conn, args.doc_id, fields)
-    message = f"已登记材料 {args.doc_id}" if args.manifest_action == "add" else f"已更新材料 {args.doc_id}"
-    if item["extraction_risk"]:
-        message += f"\n{RISK_WARNING}｜{item['doc_id']}：{item['extraction_risk']}"
-    return message
-
-
-def manifest_list(conn, args):
-    lines = []
-    for item in conn.execute("SELECT * FROM manifest ORDER BY doc_id"):
-        fields = dict(item)
-        if fields["paired_doc_ids"] is not None:
-            fields["paired_doc_ids"] = json.loads(fields["paired_doc_ids"])
-        if item["extraction_risk"]:
-            lines.append(f"{RISK_WARNING}｜{item['doc_id']}")
-        lines.append(json_text(fields))
-    return "\n".join(lines) or "尚未登记材料"
-
-
-def validate_topic(fields):
-    if not isinstance(fields, dict):
-        raise db.PrepError("知识点必须是 JSON 对象")
-    topic_id = fields.get("topic_id")
-    if not isinstance(topic_id, str) or not topic_id.strip():
-        raise db.PrepError("知识点缺少有效的 topic_id")
-
-    allowed = {"topic_id", *db.TOPIC_REQUIRED, *db.TOPIC_OPTIONAL}
-    unknown = fields.keys() - allowed
-    if unknown:
-        raise db.PrepError(f"知识点 {topic_id} 字段无效：{', '.join(sorted(unknown))}")
-    enums = {"exam_priority": db.EXAM_PRIORITIES, "target_level": db.TARGET_LEVELS}
-    fields = fields.copy()
-    for name, value in fields.items():
-        if name in enums:
-            if value not in enums[name]:
-                raise db.PrepError(f"知识点 {topic_id} 的 {name} 无效：{value!r}，可选：{' / '.join(enums[name])}")
-        elif name == "scope_unverified":
-            if type(value) is not int or value not in (0, 1):
-                raise db.PrepError(f"知识点 {topic_id} 的 scope_unverified 无效：{value!r}，可选：0 / 1")
-        elif name == "evidence_sources":
-            if value is not None:
-                if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-                    raise db.PrepError(f"知识点 {topic_id} 的 evidence_sources 必须是 JSON 字符串数组")
-                fields[name] = json_text(value)
-        elif value is not None and not isinstance(value, str):
-            raise db.PrepError(f"知识点 {topic_id} 的 {name} 必须是字符串")
-    return fields
-
-
-def topic_upsert(conn, args):
-    fields = fields_from_args(args, ("topic_id",) + db.TOPIC_REQUIRED + db.TOPIC_OPTIONAL)
-    if "scope_unverified" in fields:
-        fields["scope_unverified"] = int(fields["scope_unverified"])
-    db.topic_upsert(conn, validate_topic(fields))
-    return f"已写入知识点 {args.topic_id}"
-
-
-def topic_import(conn, args):
-    try:
-        items = json.loads(args.path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise db.PrepError(f"无法读取知识点 JSON {args.path}：{exc}") from exc
-    if not isinstance(items, list):
-        raise db.PrepError("知识总表导入文件必须是知识点对象的 JSON 数组")
-    for index, item in enumerate(items, start=1):
-        try:
-            db.topic_upsert(conn, validate_topic(item))
-        except db.PrepError as exc:
-            raise db.PrepError(f"第 {index} 条：{exc}") from exc
-    return f"已导入 {len(items)} 条知识点"
-
-
-def overview(conn, args):
-    meta = conn.execute("SELECT * FROM course_meta WHERE id = 1").fetchone()
-    directives = meta["learner_scope_directives"]
-    lines = [
-        f"[红线] 学习者授权的范围或模式指令｜{directives}" if directives else DEFAULT_RED_LINE,
-        f"目标｜{meta['target_standard']}",
-        f"考试日期｜{meta['exam_date'] or '未设置'}",
-        f"剩余时间｜{meta['remaining_budget'] or '未设置'}",
-        f"当前阶段｜{meta['current_stage'] or '未设置'}",
-        f"下一步｜{meta['next_action'] or '未设置'}",
-        "\n未消项诊断线索",
+def query(c, cmd, o):
+    actions = [
+        a
+        for a in c.actions()
+        if all(
+            not getattr(o, k) or getattr(o, k) == a["id" if k == "action" else k]
+            for k in ("chapter", "topic", "action")
+        )
     ]
-    clues = conn.execute("SELECT * FROM diagnostic_clues WHERE resolved = 0 ORDER BY clue_id").fetchall()
-    for clue in clues:
-        location = "/".join(value for value in (clue["chapter"], clue["topic_id"]) if value)
-        lines.append(f"- {clue['clue_id']}｜{clue['source']}｜{location or '未定位'}｜{clue['detail']}")
-    if not clues:
-        lines.append("暂无")
+    ids = {a["id"] for a in actions}
+    rounds = c.all("round")
+    current = [
+        j
+        for j in c.current()
+        if j["action"] in ids
+        and (not o.round or j["round"] == o.round)
+        and (not o.attempt or "t" + str(j["order"]) == o.attempt)
+    ]
+    if cmd == "material scan":
+        return [
+            p.relative_to(c.root).as_posix()
+            for p in (c.root / "raw").rglob("*")
+            if p.is_file() and not p.name.startswith(("~", "."))
+        ]
+    if cmd == "status show":
+        return c.info
+    if cmd in ("material list", "claim list"):
+        return c.all(cmd.split()[0])
+    if cmd == "clue list":
+        return c.clues()
+    if cmd == "scope diff":
+        return c.all("scope")
+    if cmd == "plan show":
+        return c.info.get("plan", [])
+    if cmd == "coverage":
+        return coverage(actions)
+    if cmd == "stats":
+        return {
+            "coverage": coverage(actions),
+            "historical": Counter(k for j in current for k in j.get("causes", [])),
+            "affected": Counter(
+                k
+                for a in ids
+                for k in {
+                    k for j in current if j["action"] == a for k in j.get("causes", [])
+                }
+            ),
+            "excluded": sum(j["disposition"] == "排除" for j in current),
+            "open": Counter(
+                k for a in actions if a["scope"] != "退场" for k in a["causes"]
+            ),
+            "rounds": len({j["round"] for j in current if j["disposition"] == "有效"}),
+        }
+    if cmd == "gaps":
+        return [
+            a
+            for a in actions
+            if a["scope"] in ("主练", "额外练习")
+            and (a["state"] != "已达标" or a["review"])
+        ]
+    if cmd == "inspect":
+        return {
+            "actions": actions,
+            "evidence": current,
+            "links": [l for l in c.all("link") if l["action"] in ids],
+        }
+    if cmd == "history":
+        return [
+            j
+            for j in c.history()
+            if j["action"] in ids
+            and (not o.round or o.round == j["round"])
+            and (not o.attempt or o.attempt == "t" + str(j["order"]))
+        ]
+    if cmd == "review list":
+        return [j for j in current if j["disposition"] == "待复核"]
+    if cmd == "round list":
+        return [{k: v for k, v in r.items() if k != "questions"} for r in rounds]
+    if (
+        cmd in ("round sheet", "round show")
+        or cmd == "export"
+        and o.view in ("paper", "feedback")
+    ):
+        r = c.attempt(o.attempt) if o.attempt else c.get(o.round, "round")
+        if o.round and r["id"] != o.round:
+            raise ValueError("轮次与尝试不匹配")
+        if cmd == "round sheet":
+            return c.sheet(r)
+        c.apply_answers(r)
+        if cmd == "round show" and o.internal:
+            return r
+        if cmd == "export" and o.view == "feedback":
+            if "number" not in r:
+                raise ValueError("未发题，无法讲评")
+            return paper(
+                r,
+                c.responses(r["number"]),
+                [j for j in current if j["round"] == r["id"]],
+            )
+        return paper(r)
+    if cmd == "check":
+        stored = {p for r in rounds for q in r["questions"] for p in q["images"]}
+        stored.update(
+            a["locator"]
+            for r in rounds
+            for a in c.responses(r.get("number")).values()
+            if a.get("locator")
+        )
+        return {
+            "orphans": [
+                p.relative_to(c.root).as_posix()
+                for p in (c.root / "_agent/prep/assets").glob("*")
+                if p.relative_to(c.root).as_posix() not in stored
+            ],
+            "missing": [
+                m["path"]
+                for m in c.all("material")
+                if m.get("path") and not (c.root / m["path"]).exists()
+            ],
+            "images": [p for p in stored if not (c.root / p).is_file()],
+            "unmapped": [a["id"] for a in actions if not a.get("source")],
+            "segments": [
+                s
+                for m in c.all("material")
+                for s in m.get("segments", [])
+                if not s.get("outcome")
+            ],
+            "foreign_keys": c.db.execute("pragma foreign_key_check").fetchall(),
+        }
+    if cmd in ("resume", "overview"):
+        active = [r for r in rounds if r["state"] not in ("已结案", "已撤销")]
+        return {
+            "course": c.info,
+            "coverage": coverage(actions),
+            "directives": [d for d in c.all("directive") if not d.get("revoked")],
+            "latest": rounds[-1]["id"] if rounds else None,
+            "next": [
+                "round sheet --attempt " + r["attempt"]
+                if "attempt" in r
+                else "round show --round " + r["id"]
+                for r in active
+            ]
+            or ["gaps"],
+            "conflicts": [a["id"] for a in actions if a["conflict"]],
+            "active": [
+                dict(c.sheet(r), round=r["id"], version=r["version"]) for r in active
+            ],
+            "review": query(c, "review list", o),
+            "check": query(c, "check", o),
+            "clues": [l for l in c.clues() if not l["resolved"]],
+        }
+    if cmd == "export":
+        if o.view == "study-source":
+            selected = []
+            for r in rounds:
+                if o.round and o.round != r["id"]:
+                    continue
+                parts = {s["part"] for s in c.slots(r["id"]) if s["action"] in ids}
+                r["questions"] = [
+                    q
+                    for q in r["questions"]
+                    if any(p["key"] in parts for p in q["parts"])
+                ]
+                if r["questions"]:
+                    c.apply_answers(r)
+                    selected.append(r)
+            return {
+                "actions": actions,
+                "claims": c.all("claim"),
+                "evidence": current,
+                "rounds": selected,
+            }
+        if o.view == "plan":
+            return "# 复习计划\n\n" + str(c.info.get("plan", "尚未安排"))
+        if o.view == "summary":
+            v = coverage(actions)
+            return (
+                f"# 复盘\n\n主练 {v['total']} 项，实测 {v['tested']} 项，达标 {v['passed']} 项。\n\n"
+                + "\n".join(
+                    f"- {a['requirement']} · {a['state']} · {'、'.join(a['causes'])}"
+                    for a in actions
+                )
+            )
+        return "|章节|知识点与动作|训练范围|验收形态|\n|---|---|---|---|\n" + "\n".join(
+            "|"
+            + "|".join(
+                v.replace("|", "\\|").replace("\n", "<br>")
+                for v in [
+                    a["chapter"],
+                    a["topic"] + " · " + a["requirement"],
+                    a["scope"],
+                    a["target"],
+                ]
+            )
+            + "|"
+            for a in actions
+            if not a.get("retired")
+        )
+    return actions
 
-    notes = json.loads(meta["profile_notes"])
-    lines.append("\n活跃复习画像")
-    if notes:
-        lines.extend(f"- {note}" for note in notes)
-    else:
-        lines.append("暂无")
 
-    chapters = {row["chapter"]: row["note"] for row in conn.execute("SELECT * FROM chapter_notes")}
-    counts = {chapter: Counter() for chapter in chapters}
-    for topic in conn.execute("SELECT * FROM topics ORDER BY chapter, topic_id"):
-        logs = db.topic_evidence(conn, topic["topic_id"])
-        _, status = derive_state(topic["exam_priority"], topic["target_level"], logs)
-        counts.setdefault(topic["chapter"], Counter())[status] += 1
-    lines.append("\n章节统计")
-    for chapter in sorted(counts):
-        counts_for_chapter = counts[chapter]
-        note = f"｜备注：{chapters[chapter]}" if chapters.get(chapter) else ""
-        lines.append(f"- {chapter}｜已达标 {counts_for_chapter[MASTERED]}｜待攻克 {counts_for_chapter[TODO]}{note}")
-    if not counts:
-        lines.append("暂无")
+def run(c, cmd, o, x):
+    if cmd in READS:
+        return query(c, cmd, o)
+    if c.info.get("closed") and cmd != "course reopen":
+        raise ValueError("课程已结案")
+    if cmd == "round prepare":
+        return c.prepare(x, o.publish)
+    if cmd in ("round publish", "round confirm", "round cancel"):
+        return c.transition(cmd, o.round, x)
+    if cmd in ("round grade", "attempt receive", "round close"):
+        if cmd == "attempt receive" and set(x) != {"responses"}:
+            raise ValueError("只接收 responses")
+        return c.grade(o.attempt, x, o.close or cmd == "round close")
+    if cmd in ("review resolve", "correct"):
+        return c.correct(x)
+    if (
+        cmd.startswith(("catalog ", "directive ", "claim "))
+        or cmd == "status set"
+        and "scene" in x
+    ):
+        before = c.actions()
+        result = c.change(cmd, x)
+        after = c.actions()
+        old = {a["id"]: a["scope"] for a in before}
+        changes = {
+            a["id"]: [old.get(a["id"]), a["scope"]]
+            for a in after
+            if old.get(a["id"]) != a["scope"]
+        }
+        diff = {
+            "command": cmd,
+            "changes": changes,
+            "before": coverage(before)["total"],
+            "after": coverage(after)["total"],
+            "reason": x.get("reason", result),
+        }
+        if o.preview:
+            c.db.rollback()
+            return diff
+        c.add("scope", "scope", diff)
+        return result
+    return c.change(cmd, x)
 
-    cutoff = (datetime.now(UTC) - timedelta(days=RECENT_TYPO_DAYS)).isoformat(timespec="seconds")
-    typo_counts = conn.execute(
-        """SELECT topic_id, COUNT(*) AS total FROM evidence_log
-           WHERE is_typo = 1 AND created_at >= ? GROUP BY topic_id ORDER BY total DESC, topic_id""",
-        (cutoff,),
-    ).fetchall()
-    total = sum(item["total"] for item in typo_counts)
-    lines.append(f"\n近 {RECENT_TYPO_DAYS} 天笔误｜{total} 条")
-    lines.extend(f"- {item['topic_id']}｜{item['total']} 条" for item in typo_counts)
-    return "\n".join(lines)
+
+HELP = {
+    "init": "仅新库。prep --course-root . init",
+    "status set": '课程元信息，可选 phase date profile scene exam name。{"phase":"首测"}',
+    "material import": '批量材料。{"items":[{"role":"课件","path":"raw/a.pdf","segments":[{"locator":"p1"}]}]}。库外用 reference 替换 path，pairs 填已有材料 ID 数组。',
+    "material revise": '补录片段去向。{"id":"m1","segments":[{"locator":"p1","outcome":"a1"}]}',
+    "clue import": '批量线索。{"items":[{"source":"答疑","chapter":"网络层","text":"子网划分"}]}。可用 action 代替 chapter。',
+    "claim import": '当期明示方可降档。rule 取 主练 明确排除 了解 未知。{"items":[{"target":"a1","rule":"了解","basis":"当期明示","source":"课堂第3页"}]}',
+    "directive add": 'mode 取 加练 暂停 阅读 移出 恢复。{"target":"course","mode":"暂停","reason":"学习者原话"}',
+    "catalog import": "目标形态 "
+    + FORMS
+    + '。缺来源进入候选。{"chapter":"章","source":{"material":"m1","locator":"p1"},"topics":[{"title":"主题","actions":[{"key":"x","target":"应用","requirement":"求窗口"}]}]}',
+    "catalog revise": '修订或 split 动作数组。{"action":"a1","reason":"补核","target":"回忆"}',
+    "catalog link": '复核退场证据。{"id":"j1","action":"a2","reason":"原答第二步"}',
+    "plan set": '宏观安排。{"plan":"第一天阅读，第二天综合练习"}',
+    "round prepare": "--publish 生成待交付题面。主辅取 主 辅。形态 "
+    + FORMS
+    + '。辨认加 condition，应用在 private 加 check 对象，含 method 和 result。{"phase":"首测","questions":[{"key":"Q1","stem":"写出定义","parts":[{"key":"p1","prompt":"什么是协议？","slots":[{"action":"a1","role":"主","form":"回忆"}],"private":{"answer":"通信规则","points":["规则"]}}]}]}',
+    "round confirm": '--round r1 实际发出后确认。{"version":"v1"}',
+    "attempt receive": '--attempt t1。已作答 交白卷 未触达 已改阅读。{"responses":[{"part":"p1","state":"已作答","answer":"原答"}]}',
+    "round grade": "--attempt t1 [--close]。处置 有效 待复核 未触达 已改阅读 漏出 无效题。表现 独立全对 受提示完成 猜对或有疑 错或部分错。错误需 note 与 causes 数组，取 "
+    + CAUSES
+    + '。{"responses":[{"part":"p1","state":"已作答","answer":"原答"}],"judgements":[{"slot":"s1","disposition":"有效","result":"独立全对"}]}',
+    "correct": '以当前判读 ID 更正。{"id":"j1","reason":"纯笔误","judgement":{"disposition":"排除"}}',
+    "export": "--view topics|plan|paper|feedback|summary|study-source。题面和讲评需 --round r1。--output 新文件路径。",
+}
+HELP["review resolve"] = HELP["correct"]
 
 
-def inspect_topics(conn, args):
-    query = "SELECT * FROM topics WHERE 1 = 1"
-    params = []
-    if args.ch is not None:
-        query += " AND chapter = ?"
-        params.append(args.ch)
-    if args.topic is not None:
-        db.require_topic(conn, args.topic)
-        query += " AND topic_id = ?"
-        params.append(args.topic)
-    if args.only == "core":
-        query += " AND exam_priority = '核心重点'"
-    topics = conn.execute(query + " ORDER BY chapter, topic_id", params).fetchall()
-
-    lines = []
-    references = []
-    for topic in topics:
-        logs = db.topic_evidence(conn, topic["topic_id"])
-        fine_state, learner_state = derive_state(topic["exam_priority"], topic["target_level"], logs)
-        if args.only == "todo" and learner_state != TODO:
-            continue
-        item = dict(topic)
-        if item["evidence_sources"] is not None:
-            item["evidence_sources"] = json.loads(item["evidence_sources"])
-        if item["slide_ref"]:
-            references.append(item["slide_ref"])
-        lines.append(json_text(item))
-        lines.append(f"精细状态｜{fine_state}　学习者状态｜{learner_state}")
-        lines.append(f"最近证据（最多 {RECENT_LOG_LIMIT} 条，共 {len(logs)} 条）")
-        lines.extend(json_text(dict(log)) for log in reversed(logs[-RECENT_LOG_LIMIT:]))
-        lines.append("")
-
-    documents = conn.execute(
-        "SELECT doc_id, extraction_risk FROM manifest WHERE extraction_risk <> '' ORDER BY doc_id"
+def main():
+    p = argparse.ArgumentParser(
+        description="课程备考工具", epilog="命令 · " + ", ".join(WRITES + READS)
     )
-    refs_text = "\n".join(references)
-    risks = [
-        f"- {doc['doc_id']}｜{doc['extraction_risk']}" for doc in documents
-        if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(doc['doc_id'])}(?![A-Za-z0-9_.-])", refs_text)
-    ]
-    if risks:
-        lines = [RISK_WARNING, *risks, "", *lines]
-    return "\n".join(lines).rstrip() or "没有符合条件的知识点"
-
-
-def round_open(conn, args):
-    db.round_open(conn, args.round, args.question, args.source_ref)
-    return f"已登记轮次 {args.round}｜单题 {'、'.join(args.question)}"
-
-
-def round_set_question(conn, args):
-    db.round_set_question(conn, args.round, args.question, args.state, args.source_ref)
-    return f"已更新 {args.round}/{args.question}｜{args.state}"
-
-
-def round_close(conn, args):
-    db.round_close(conn, args.round)
-    return f"轮次 {args.round} 已结案"
-
-
-def log_add(conn, args):
-    topic = db.require_topic(conn, args.topic)
-    logs = db.topic_evidence(conn, args.topic)
-    before = derive_state(topic["exam_priority"], topic["target_level"], logs)
-    log_id = db.log_add(conn, args.round, args.question, args.topic, args.role, args.form, args.result, args.note)
-    logs = db.topic_evidence(conn, args.topic)
-    after = derive_state(topic["exam_priority"], topic["target_level"], logs)
-    return f"已追加证据 {log_id}｜{args.topic}｜{' / '.join(before)} -> {' / '.join(after)}"
-
-
-def log_mark_typo(conn, args):
-    db.log_mark_typo(conn, args.log_id, args.reason)
-    return f"证据 {args.log_id} 已标记为笔误"
-
-
-def status_set(conn, args):
-    fields = fields_from_args(args, db.META_FIELDS)
-    if (args.chapter is None) != (args.chapter_note is None):
-        raise db.PrepError("--chapter 与 --chapter-note 必须同时提供")
-    if not fields and args.chapter is None:
-        raise db.PrepError("请提供至少一项课程信息或章节备注")
-    db.status_set(conn, fields, args.chapter, args.chapter_note)
-    return "已更新课程状态"
-
-
-def clue_add(conn, args):
-    if args.topic is not None:
-        db.require_topic(conn, args.topic)
-    db.clue_add(conn, args.clue_id, args.source, args.topic, args.chapter, args.detail)
-    return f"已登记诊断线索 {args.clue_id}"
-
-
-def profile_set(conn, args):
-    if not 1 <= len(args.note) <= 5 or any(not note.strip() for note in args.note):
-        raise db.PrepError("复习画像需要 1 至 5 条非空 --note")
-    db.profile_set(conn, args.note)
-    return f"已设置 {len(args.note)} 条活跃复习画像"
-
-
-class PrepParser(argparse.ArgumentParser):
-    def error(self, message):
-        self.exit(1, f"{self.prog}: {message}\n")
-
-
-def command(group, name, handler, *, write=False, output=False):
-    parser = group.add_parser(name)
-    parser.set_defaults(handler=handler, write=write)
-    if output:
-        parser.add_argument("--output", type=Path, help="将完整结果写入 UTF-8 文件")
-    return parser
-
-
-def build_parser():
-    parser = PrepParser(prog="prep", description="管理课程材料、知识点和练习证据")
-    parser.add_argument("--db", required=True, type=Path, help="课程数据库路径")
-    commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("init")
-
-    manifest = commands.add_parser("manifest").add_subparsers(dest="manifest_action", required=True)
-    manifest_enums = {
-        "format": db.MANIFEST_FORMATS, "layer": db.MANIFEST_LAYERS, "role": db.MANIFEST_ROLES,
-        "tier": db.MANIFEST_TIERS, "state": db.MANIFEST_STATES,
-    }
-    for action in ("add", "update"):
-        material = command(manifest, action, manifest_write, write=True)
-        material.add_argument("--doc-id", required=True)
-        for field in db.MANIFEST_REQUIRED:
-            material.add_argument(f"--{field}", choices=manifest_enums.get(field), required=action == "add")
-        material.add_argument("--coverage")
-        material.add_argument("--paired-doc-ids", type=string_list, metavar="JSON")
-        material.add_argument("--extraction-risk")
-    command(manifest, "list", manifest_list, output=True)
-
-    topic = commands.add_parser("topic").add_subparsers(required=True)
-    upsert = command(topic, "upsert", topic_upsert, write=True)
-    upsert.add_argument("--topic-id", required=True)
-    upsert.add_argument("--chapter")
-    upsert.add_argument("--title")
-    upsert.add_argument("--slide-ref")
-    upsert.add_argument("--exam-priority", choices=db.EXAM_PRIORITIES)
-    upsert.add_argument("--scope-unverified", choices=("0", "1"))
-    upsert.add_argument("--target-level", choices=db.TARGET_LEVELS)
-    upsert.add_argument("--acceptance-note")
-    upsert.add_argument("--evidence-sources", type=string_list, metavar="JSON")
-    upsert.add_argument("--conflict-note")
-    upsert.add_argument("--course-conventions")
-    upsert.add_argument("--refs")
-    command(topic, "import", topic_import, write=True).add_argument("path", type=Path)
-
-    command(commands, "overview", overview, output=True)
-    inspect = command(commands, "inspect", inspect_topics, output=True)
-    inspect.add_argument("--ch")
-    inspect.add_argument("--topic")
-    inspect.add_argument("--only", choices=("todo", "core"))
-
-    rounds = commands.add_parser("round").add_subparsers(required=True)
-    opening = command(rounds, "open", round_open, write=True)
-    opening.add_argument("--round", required=True)
-    opening.add_argument("--question", required=True, action="append", help="可重复提供")
-    opening.add_argument("--source-ref")
-    set_question = command(rounds, "set-q", round_set_question, write=True)
-    set_question.add_argument("--round", required=True)
-    set_question.add_argument("--question", required=True)
-    set_question.add_argument("--state", required=True, choices=db.QUESTION_STATES)
-    set_question.add_argument("--source-ref")
-    command(rounds, "close", round_close, write=True).add_argument("--round", required=True)
-
-    logs = commands.add_parser("log").add_subparsers(required=True)
-    add_log = command(logs, "add", log_add, write=True)
-    add_log.add_argument("--round", required=True)
-    add_log.add_argument("--question", required=True)
-    add_log.add_argument("--topic", required=True)
-    add_log.add_argument("--role", required=True, choices=db.EVIDENCE_ROLES)
-    add_log.add_argument("--form", required=True, choices=db.EVIDENCE_FORMS)
-    add_log.add_argument("--result", required=True, choices=db.EVIDENCE_RESULTS)
-    add_log.add_argument("--note")
-    typo = command(logs, "mark-typo", log_mark_typo, write=True)
-    typo.add_argument("--log-id", type=int, required=True)
-    typo.add_argument("--reason", required=True)
-
-    status = commands.add_parser("status").add_subparsers(required=True)
-    set_status = command(status, "set", status_set, write=True)
-    for name in db.META_FIELDS:
-        set_status.add_argument("--" + name.replace("_", "-"))
-    set_status.add_argument("--chapter")
-    set_status.add_argument("--chapter-note")
-
-    clues = commands.add_parser("clue").add_subparsers(required=True)
-    clue = command(clues, "add", clue_add, write=True)
-    clue.add_argument("--clue-id", required=True)
-    clue.add_argument("--source", required=True, choices=db.CLUE_SOURCES)
-    clue.add_argument("--topic")
-    clue.add_argument("--chapter", required=True)
-    clue.add_argument("--detail", required=True)
-
-    profile = commands.add_parser("profile").add_subparsers(required=True)
-    command(profile, "set", profile_set, write=True).add_argument("--note", required=True, action="append")
-    return parser
-
-
-def main(argv=None):
-    args = build_parser().parse_args(argv)
+    p.add_argument("command", nargs="+")
+    for name in (
+        "db",
+        "course-root",
+        "chapter",
+        "topic",
+        "action",
+        "round",
+        "attempt",
+        "input",
+        "output",
+    ):
+        p.add_argument("--" + name)
+    for name in ("publish", "close", "json", "internal", "preview"):
+        p.add_argument("--" + name, action="store_true")
+    p.add_argument(
+        "--view",
+        choices=["topics", "plan", "paper", "feedback", "study-source", "summary"],
+        default="topics",
+    )
+    if "--help" in sys.argv:
+        for name in sorted(WRITES + READS, key=len, reverse=True):
+            if " " + name + " " in " " + " ".join(sys.argv[1:]) + " ":
+                p.epilog = (
+                    name
+                    + " · "
+                    + HELP.get(
+                        name,
+                        '{"id":"目标编号","reason":"依据"}'
+                        if name
+                        in ("directive revoke", "material retire", "clue resolve")
+                        else '{"reason":"依据"}'
+                        if name in ("round cancel", "course finish", "course reopen")
+                        else "按需提供筛选参数。",
+                    )
+                )
+                p.formatter_class = argparse.RawTextHelpFormatter
+                break
+    o = p.parse_args()
+    cmd = " ".join(o.command)
+    if (
+        cmd == "export"
+        and o.view in ("feedback", "paper")
+        and not (o.round or o.attempt)
+    ):
+        p.error("需要 --round 或 --attempt")
+    if cmd not in WRITES + READS:
+        p.error("未知命令 " + cmd)
+    path = Path(o.db or Path(o.course_root or ".") / "_agent/prep/prep.db").resolve()
+    root = Path(o.course_root or ".").resolve()
+    if o.db and not o.course_root and len(path.parents) > 2:
+        root = path.parents[2]
+    if not o.course_root and path.parent.parts[-2:] != ("_agent", "prep"):
+        p.error("自定义库需 --course-root")
+    if o.preview and not cmd.startswith(
+        (
+            "catalog import",
+            "catalog revise",
+            "catalog link",
+            "directive ",
+            "claim import",
+        )
+    ):
+        p.error("仅范围变更支持 --preview")
+    if cmd in ("round grade", "attempt receive", "round close") and not o.attempt:
+        p.error("需要 --attempt")
+    if not o.db and path.parent != root / "_agent" / "prep":
+        p.error("默认工作层路径越界")
+    if path.is_relative_to(root / "raw") or path.is_relative_to(
+        (root / "raw").resolve()
+    ):
+        p.error("raw 只读")
     try:
-        if args.action == "init":
-            db.initialize(args.db)
-            print(f"已初始化数据库 {args.db}")
-            return 0
-        if not args.db.is_file():
-            raise db.PrepError(f"数据库尚未初始化：{args.db}，请先运行 prep --db <路径> init")
-        with closing(db.connect(args.db)) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE" if args.write else "BEGIN")
-            db.require_initialized(conn, args.db)
-            result = args.handler(conn, args)
-        output = getattr(args, "output", None)
-        if output is None:
-            print(result)
+        x = {}
+        if o.input:
+            x = json.loads(
+                sys.stdin.buffer.read()
+                if o.input == "-"
+                else Path(o.input).read_bytes()
+            )
+        write = cmd in WRITES
+        if o.input and (not write or cmd in ("init", "round publish")):
+            p.error("此命令不接收载荷")
+        if o.close and cmd != "round grade" or o.publish and cmd != "round prepare":
+            p.error("检查 --close 或 --publish")
+        if not isinstance(x, dict):
+            p.error("输入应为对象")
+        if write and o.output:
+            p.error("写命令不支持 --output")
+        with closing(connect(path, cmd == "init", write)) as db, db:
+            db.execute("begin immediate" if write else "begin")
+            if cmd == "init":
+                Store(db).add("course", "c", {"name": root.name})
+                result = {"db": str(path)}
+            else:
+                result = run(Practice(db, root), cmd, o, x)
+        out = (
+            result
+            if not write and isinstance(result, str) and not o.json
+            else dump(result)
+        )
+        if o.output:
+            dest = Path(o.output).resolve()
+            if (
+                dest.is_relative_to((root / "raw").resolve())
+                or dest.is_relative_to(root / "raw")
+                or dest.is_relative_to(root / "_agent")
+                or dest == path
+            ):
+                p.error("禁止覆盖原件或工作层")
+            if cmd == "export" and o.view in ("paper", "feedback") and not o.json:
+                import re
+                import shutil
+
+                if dest.exists():
+                    raise ValueError("目标已存在")
+                names = re.findall(r"!\[附图\]\(<(_agent/prep/assets/[^>]+)>\)", out)
+                for name in names:
+                    if (
+                        not (root / name)
+                        .resolve()
+                        .is_relative_to(root / "_agent/prep/assets")
+                        or not (root / name).is_file()
+                    ):
+                        raise ValueError("缺少题面附件 " + name)
+                for name in names:
+                    target = dest.parent / (dest.stem + ".assets") / Path(name).name
+                    if target.resolve().parent.parent != dest.parent:
+                        raise ValueError("输出路径越界")
+                    target.parent.mkdir(exist_ok=True)
+                    if not target.exists():
+                        shutil.copyfile(root / name, target)
+                    elif target.read_bytes() != (root / name).read_bytes():
+                        raise ValueError("附件冲突")
+                    out = out.replace(name, target.relative_to(dest.parent).as_posix())
+            with dest.open("x", encoding="utf8") as f:
+                f.write(out + "\n")
         else:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(result + "\n", encoding="utf-8")
-            print(f"已写入 {output}")
-        return 0
-    except (db.PrepError, OSError, sqlite3.Error) as exc:
-        print(f"prep: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+            sys.stdout.reconfigure(encoding="utf8")
+            print(out)
+    except (ValueError, KeyError, sqlite3.Error, OSError) as e:
+        p.error(f"{cmd} · {e}")

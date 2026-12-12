@@ -1,59 +1,120 @@
-"""Replay a topic's evidence in log_id order to derive mastery."""
+"""Pure decisions over ordered course facts."""
 
-UNVERIFIED = "未验证"
-RECOGNIZED = "仅辨认或猜对"
-GAP = "有具体缺口"
-INDEPENDENT = "能独立完成"
-VARIATION = "通过变式"
-EXCLUDED = "不纳入主练"
-MASTERED = "已达标"
-TODO = "待攻克"
+from itertools import combinations, groupby
+
+FORMS = "辨认 回忆 应用"
+FAIL = "错或部分错"
 
 
-def derive_state(exam_priority, target_level, evidence):
-    """Return (fine state, learner state) for log_id-ordered evidence of one topic."""
-    if exam_priority in ("了解", "明确不考"):
-        return EXCLUDED, EXCLUDED
-
-    state = UNVERIFIED
-    main_rounds = set()
-    state_before_aux_error = None
-    rounds_before_aux_error = set()
-    aux_successes = 0
-
-    for log in evidence:
-        result = log["result"]
-        if log["is_typo"] or result == "未触达":
+def scope(a, claims, directives, scene):
+    targets = {"course", a["chapter"], a["topic"], a["id"]}
+    applicable = [
+        c for c in claims if c["target"] in targets and c.get("scene", scene) == scene
+    ]
+    replaced = {c.get("replaces") for c in applicable}
+    active = [c for c in applicable if c["id"] not in replaced]
+    explicit = [c for c in active if c["basis"] == "当期明示" and c["rule"] != "未知"]
+    rules = {
+        c["rule"]
+        for c in explicit or active
+        if c["rule"] in ("主练", "了解", "明确排除")
+    }
+    group = next(iter(rules)) if len(rules) == 1 else "主练"
+    if not a.get("source") or a.get("candidate"):
+        group = "待核候选"
+    paused = False
+    base = group
+    for d in directives:
+        if d["target"] not in targets or d.get("revoked"):
             continue
+        mode = d["mode"]
+        if mode in ("暂停", "阅读", "恢复"):
+            paused = mode != "恢复"
+        elif mode == "移出":
+            group = "学习者移出"
+        elif mode == "加练":
+            group = "主练" if base in ("了解", "主练") else "额外练习"
+    return {
+        "scope": "退场" if a.get("retired") else group,
+        "paused": paused,
+        "conflict": len(rules) > 1,
+        "basis": [c["id"] for c in active],
+    }
 
-        is_aux = log["role"] == "辅"
-        meets_target = target_level == "辨认" or log["q_form"] == "手写"
 
-        if result == "错或部分错":
-            state_before_aux_error = (
-                state if is_aux and state in (INDEPENDENT, VARIATION) else None
+def replay(target, rows):
+    tested = matched = gap = passed = False
+    wins = []
+    review = []
+    causes = set()
+    reason = "未安排"
+    for attempt, batch in groupby(rows, lambda j: j["order"]):
+        errors, successes = [], []
+        for j in batch:
+            reason = j["disposition"]
+            if reason == "待复核":
+                review.append(j["id"])
+            if reason != "有效":
+                continue
+            reason = j["result"]
+            if reason == FAIL:
+                errors.append(j)
+            if j["role"] != "主":
+                continue
+            tested = True
+            if j["form"] == target:
+                matched = True
+                if reason == "独立全对":
+                    successes.append((attempt, j["origin"], j.get("condition")))
+        if errors:
+            wins.clear()
+            passed = False
+            gap = True
+            for j in errors:
+                causes.update(j["causes"])
+            continue
+        wins.extend(successes)
+        if target == "辨认":
+            passed = any(
+                x[2] and y[2] and all(a != b for a, b in zip(x, y))
+                for x, y in combinations(wins, 2)
             )
-            if state_before_aux_error is not None:
-                rounds_before_aux_error = set(main_rounds)
-            state = GAP
-            main_rounds.clear()
-            aux_successes = 0
-        elif result == "独立全对" and is_aux and meets_target:
-            if state_before_aux_error is not None:
-                aux_successes += 1
-                if aux_successes == 2:
-                    state = state_before_aux_error
-                    main_rounds = set(rounds_before_aux_error)
-                    state_before_aux_error = None
-                    aux_successes = 0
         else:
-            aux_successes = 0
-            if result == "独立全对" and not is_aux and meets_target:
-                state_before_aux_error = None
-                main_rounds.add(log["round_id"])
-                state = VARIATION if len(main_rounds) >= 2 else INDEPENDENT
-            elif state == UNVERIFIED and (result != "独立全对" or not is_aux):
-                state = RECOGNIZED
+            passed = bool(wins)
+        if passed:
+            gap = False
+            causes.clear()
+    state = (
+        "未实测"
+        if not tested
+        else "形态不足"
+        if not matched
+        else "已达标"
+        if passed
+        else "待复测"
+    )
+    return {
+        "state": state,
+        "tested": tested,
+        "matched": matched,
+        "gap": gap,
+        "causes": sorted(causes),
+        "review": review,
+        "reason": "辨认待二检" if wins and not passed else reason,
+    }
 
-    mastered = state == VARIATION or (target_level == "手写输出" and state == INDEPENDENT)
-    return state, MASTERED if mastered else TODO
+
+def coverage(rows):
+    main = [a for a in rows if a["scope"] == "主练"]
+    topics = {}
+    for a in main:
+        counts = topics.setdefault(a["chapter"] + " / " + a["topic"], [0, 0])
+        counts[0] += int(a["state"] == "已达标")
+        counts[1] += 1
+    return {
+        "total": len(main),
+        "tested": sum(a["tested"] for a in main),
+        "matched": sum(a["matched"] for a in main),
+        "passed": sum(a["state"] == "已达标" for a in main),
+        "topics": topics,
+    }
