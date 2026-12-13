@@ -8,12 +8,17 @@ from .derive import FAIL, FORMS
 CAUSES = "概念遗忘 原理误区 方法盲区 计算与审题失误 归因待查"
 
 
-def can_reveal(grades):
+def can_reveal(grades, slots, part):
     """Only settled judgements can disclose the solution and free-text notes."""
-    return bool(grades) and all(j["disposition"] == "有效" for j in grades)
+    expected = {s["id"] for s in slots if s["part"] == part}
+    return (
+        bool(expected)
+        and expected == {j["slot"] for j in grades}
+        and all(j["disposition"] == "有效" for j in grades)
+    )
 
 
-def paper(r, responses=None, grades=()):
+def paper(r, responses=None, grades=(), slots=()):
     lines = []
     for n, q in enumerate(r["questions"], 1):
         lines.append(f"## 第 {n} 题\n\n{q['stem']}")
@@ -28,7 +33,7 @@ def paper(r, responses=None, grades=()):
             if complete:
                 a = responses[p["key"]]
                 selected = [j for j in grades if j["part"] == p["key"]]
-                reveal = can_reveal(selected)
+                reveal = can_reveal(selected, slots, p["key"])
                 notes = [
                     j["note"]
                     if reveal and j.get("note")
@@ -36,7 +41,13 @@ def paper(r, responses=None, grades=()):
                     for j in selected
                 ]
                 solution = p["private"]["answer"] if reveal else "暂不判定"
-                cells = [a.get("answer", a["state"]), solution, "、".join(notes)]
+                cells = [
+                    a.get(
+                        "answer", "原答见提交材料" if a.get("locator") else a["state"]
+                    ),
+                    solution,
+                    "、".join(notes),
+                ]
                 lines.append(
                     "|你的作答|正确答案|核对|\n|---|---|---|\n|"
                     + "|".join(
@@ -92,7 +103,13 @@ class Practice(Course):
                 old = self.get(x["redo"], "round")
                 origins = {z["key"]: z["origin"] for z in old["questions"]}
                 q["origin"] = origins[q["key"]]
-            q.setdefault("origin", rid + "-" + q["key"])
+            if "origin" not in q:
+                identity = [
+                    q["stem"],
+                    q["images"],
+                    [part["prompt"] for part in q["parts"]],
+                ]
+                q["origin"] = hashlib.sha256(dump(identity).encode()).hexdigest()[:20]
             for p in q["parts"]:
                 fields(p, "key prompt slots private")
                 if p["key"] in parts:
@@ -189,11 +206,19 @@ class Practice(Course):
     def sheet(self, r):
         slots = self.slots(r["id"])
         done = {j["slot"] for j in self.current() if j["round"] == r["id"]}
+        responses = self.responses(r.get("number"))
+        pending = [s for s in slots if s["id"] not in done]
         return {
             "attempt": r.get("attempt"),
             "state": r["state"],
-            "responses": self.responses(r.get("number")),
-            "missing": [s for s in slots if s["id"] not in done],
+            "responses": responses,
+            "awaiting_response": list(
+                dict.fromkeys(s["part"] for s in pending if s["part"] not in responses)
+            )
+            if r.get("attempt")
+            else [],
+            "awaiting_grade": [s["id"] for s in pending if s["part"] in responses],
+            "missing": pending,
         }
 
     def judge(self, r, j, previous=None):
@@ -289,7 +314,13 @@ class Practice(Course):
                     r["id"],
                     s["part"],
                     s["action"],
-                    dump(dict(s, origin=original["origin"], extra=True)),
+                    dump(
+                        dict(
+                            s,
+                            origin=original["origin"],
+                            extra=True,
+                        )
+                    ),
                 ),
             )
         for j in x.get("judgements", []):
@@ -315,6 +346,9 @@ class Practice(Course):
             "role form result causes note score condition",
         )
         j = dict(x["judgement"], slot=old["slot"])
+        for key in ("role", "form", "condition"):
+            if key in old:
+                j.setdefault(key, old[key])
         j["note"] = x["reason"] + " " + j.get("note", "")
         if x.get("answer"):
             self.add(
@@ -337,6 +371,11 @@ class Practice(Course):
                             self.get(old["round"], "round"),
                             {
                                 "slot": s["id"],
+                                **{
+                                    k: other[k]
+                                    for k in ("role", "form", "condition")
+                                    if k in other
+                                },
                                 "disposition": "待复核",
                                 "note": x["reason"],
                             },

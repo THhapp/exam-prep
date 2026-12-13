@@ -205,18 +205,18 @@ def picture(root, name):
     return f"data:image/{mime};base64," + base64.b64encode(data).decode()
 
 
-def feedback(p, a, js, complete):
+def feedback(p, a, js, complete, slots):
     error = any(j.get("result") == FAIL for j in js)
     review = any(j["disposition"] == "待复核" for j in js)
     label = " · ".join(dict.fromkeys(j.get("result", j["disposition"]) for j in js))
     answer = "暂不判定" if complete else "同组仍有未作答内容"
     notes = ""
-    if complete and can_reveal(js):
+    if complete and can_reveal(js, slots, p["key"]):
         answer = p["private"]["answer"]
         notes = "".join(rich(j["note"]) for j in js if j.get("note"))
     first, _, rest = answer.partition("\n\n")
     solution = (
-        rich(first) + "<details><summary>完整推导</summary>" + rich(rest) + "</details>"
+        rich(first) + "<details><summary>详细解答</summary>" + rich(rest) + "</details>"
         if rest and not any(k in answer for k in ("$$", "```"))
         else rich(answer)
     )
@@ -240,6 +240,7 @@ def render(c, r):
     images = {}
     if graded:
         c.apply_answers(r)
+        slots = c.slots(r["id"])
         answers = c.responses(r["number"])
         grades = [j for j in c.current() if j["round"] == r["id"]]
     if r["state"] == "已撤销":
@@ -268,7 +269,9 @@ def render(c, r):
             cls = detail = badge = ""
             if graded:
                 js = [j for j in grades if j["part"] == p["key"]]
-                cls, detail = feedback(p, answers.get(p["key"], {}), js, complete)
+                cls, detail = feedback(
+                    p, answers.get(p["key"], {}), js, complete, slots
+                )
                 badge = (
                     '<span class="badge">'
                     + ("有误 " if "error" in cls else "")

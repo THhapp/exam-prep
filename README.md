@@ -1,38 +1,24 @@
 # exam-prep
 
-面向闭卷理解、计算和工科主干课的考前练习工具。学习者自主学习，exam-prep 帮助你看清**考什么、练过什么、掌握到什么程度、接下来练什么**。
+面向闭卷理解、计算和工科主干课的考前练习工具。学习者自主学习，备考 Agent 帮你确认**考什么、练过什么、哪些已达标、接下来练什么**。
 
-备考 Agent 从课件、作业和试卷中提取可独立考查的动作，明确通过标准，出题、验算并评阅作答。标准库 CLI `prep` 用每课一个 SQLite 文件保存原题、作答和判读，自动检查漏评、统计进度并列出复测项。考情不完整时，进度只针对已确认的训练范围。
+[Skill](skills/exam-prep/SKILL.md) 指导 Agent 读材料、拆分考查动作、出题、验算和评阅。Python 命令行工具 `prep` 在每门课的 SQLite 库保存原题、作答与判读，检查漏评并计算进度。默认按已确认的主练范围高标准验收。读过材料、答过同主题另一问都不能替代独立作答。
 
-例如，能根据窗口边界算出还能发送多少字节，只能证明这一项通过。能否根据速率和往返时延反推窗口大小，需要另行验证。读过相关课件也不会让这项自动达标。
+## 开始备考
 
-评阅给出标答、必要解法、失分原因和下一步练习建议，不主动展开系统讲授。你决定学习方式和复习深度，也可以按需指定范围，让 Agent 整理真题、错题或其他考前材料。
+宿主需要能加载本地 Skill、读取课程文件并执行终端命令。CLI 使用 Python 3.11+ 标准库。在仓库根执行 `python -m pip install -e .` 或 `uv tool install --editable .`。确认宿主能运行 `prep --help`，再将整个 `skills/exam-prep/` 目录复制到宿主的 Skill 搜索目录。
 
-Python 3.11+ · MIT · 无运行时第三方依赖。第二代采用新库格式。旧库保留原样，不能直接升级。无须提供考试日期、分值或历年卷。
+1. 为课程准备独立目录，课件、作业和试卷放进只读的 `raw/`。没有历年卷、考试日期或分值也能开始。
+2. 让 Agent 在课程根工作。可以直接说「请用 exam-prep 盘点现有材料，给我核对已知考试要求、未知信息和训练范围。先不要出题。」
+3. 核对清单与计划后决定何时开练。你决定范围、节奏和学习方式。需要特定复习材料时再说明内容与深度。
+4. 在对话中看题，或打开课程根的 **练习.html**。按自己的方式作答，回到对话交卷。评阅给出原答、标答、必要解法与失分依据。整轮结案后刷新页面，可逐问对照并筛选错误和待复核项。
 
-## 每轮只看一份练习页
+例如，3 项主练中已测 2 项、按目标形态测过 1 项、通过 1 项，下一步应分别检查未测项和形态不足项。计数只反映已登记的训练要求，不代表卷面分数或剩余时间。
 
-发卷后双击课程根目录的 **练习.html**。纸笔作答，在原对话交卷。整轮评阅结束后刷新同一标签页，逐问对照原答和标答，筛选有误或待复核的小问。下一轮发布时程序替换同一个文件。历史记录留在数据库，已有 Markdown 导出照常使用。
+## 文件与隐私
 
-页面可离线查看和打印，无需启动服务。评阅页切回试卷只是隐藏答案，不能作为保密试卷分发。请勿手工修改程序生成的文件。若更新失败，先看 `prep resume`，修复提示的问题后执行 `prep page rebuild`，不要重复交卷。
+每课只维护当前轮的一份离线练习页，下一轮发布时覆盖。评阅页切回试卷只隐藏答案，不能作为保密试卷分发。历史练习保存在 `_agent/prep/`，数据库和附件为本地明文，备份时一起保存。CLI 不上传材料，宿主的文件处理方式取决于其配置。第一代数据库请原样保留，另建新库。
 
-## 安装与试用
+## 技术参考
 
-在仓库根执行 `python -m pip install -e .` 或 `uv tool install --editable .`。将 [skills/exam-prep](skills/exam-prep/SKILL.md) 所在目录完整复制到宿主的 Skill 搜索目录。文档、图片和手写答卷交给宿主读取，本项目不上传资料。
-
-在新的课程目录执行下面的命令。JSON 示例使用支持单引号的 shell，Windows 管道请使用 UTF-8。
-
-```sh
-prep init
-echo '{"items":[{"role":"课堂","reference":"课堂笔记"}]}' | prep material import --input -
-echo '{"chapter":"运输层","source":{"material":"m1","locator":"窗口例题"},"topics":[{"title":"滑动窗口","actions":[{"key":"size","target":"应用","requirement":"给定速率和时延，计算所需窗口"}]}]}' | prep catalog import --input -
-prep export --view topics
-prep gaps
-prep resume
-```
-
-从 `prep round prepare --help` 查看第一轮模板，或按 [完整示例](docs/field-evaluation.md#interface) 从新库登记一份材料后依次发题、评阅。每次接手先查 `resume`。练过一个动作不会覆盖同主题的其他动作。
-
-- 课程根留给人读成稿，`raw/` 只读，工作区为 `_agent/prep/`。数据库和附件均为本地明文，保留时一起备份。
-- [CLI 与数据约定](docs/cli-and-db-design.md) · [设计与实战评估](docs/field-evaluation.md) · [维护范围](docs/roadmap.md)
-- 在仓库根运行测试。PowerShell 使用 `$env:PYTHONPATH='src'; python -m unittest discover -s tests -v`，POSIX 使用 `PYTHONPATH=src python -m unittest discover -s tests -v`。测试只使用合成数据。
+[命令、合成示例与页面恢复](docs/cli.md) · [证据与状态](docs/architecture.md) · [实战依据](docs/field-evaluation.md) · [维护与验收](docs/maintenance.md) · [MIT](LICENSE)

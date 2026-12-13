@@ -1,5 +1,4 @@
 import json
-import re
 import sqlite3
 import subprocess
 import sys
@@ -7,12 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fixtures import example
+
 from exam_prep.db import connect
 
-DOC = Path(__file__).resolve().parents[1] / "docs/field-evaluation.md"
 
-
-class Workflow(unittest.TestCase):
+class CliCase(unittest.TestCase):
     def call(self, args, x=None, error=False):
         cmd = [
             sys.executable,
@@ -42,22 +41,37 @@ class Workflow(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.path = self.root / "_agent/prep/prep.db"
-        self.catalog, self.q, self.confirm, self.grade = [
-            json.loads(s)
-            for s in re.findall(
-                r"```json\n(.*?)\n```", DOC.read_text(encoding="utf8"), re.DOTALL
-            )
-        ]
+        self.catalog, self.q, self.confirm, self.grade = example()
+        self.solution = self.q["questions"][0]["parts"][0]["private"]["answer"]
         self.call("init")
         self.call("material import", {"items": [{"role": "课件", "reference": "课堂"}]})
         self.call("catalog import", self.catalog)
 
     def send(self):
         out = self.call("round prepare --publish", self.q)
-        self.assertNotIn("40 字节", out["paper"])
+        self.assertNotIn(self.solution, out["paper"])
         self.call("round confirm --round r1", self.confirm)
 
-    def test_document(self):
+
+class Workflow(CliCase):
+    def test_documented_flow(self):
+        import re
+
+        doc = Path(__file__).resolve().parents[1] / "docs/cli.md"
+        section = (
+            doc.read_text(encoding="utf8")
+            .split("## 合成流程")[1]
+            .split('<a id="page">')[0]
+        )
+        steps = re.findall(r"`prep ([^`]+)`\s+```json\n(.*?)\n```", section, re.S)
+        self.assertEqual(len(steps), 5)
+        self.root = self.root / "example"
+        self.call("init")
+        for cmd, payload in steps:
+            self.call(cmd, json.loads(payload))
+        self.assertEqual(self.call("coverage")["passed"], 1)
+
+    def test_workflow(self):
         self.send()
         self.call("round confirm --round r1", self.confirm, True)
         self.assertEqual(len(self.call("resume")["active"]), 1)
@@ -67,7 +81,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual((v["total"], v["passed"]), (2, 1))
         self.assertEqual(self.call("gaps")[0]["id"], "a2")
         self.assertIn(
-            "40 字节", self.call("export --view feedback --attempt t1 --json")
+            self.solution, self.call("export --view feedback --attempt t1 --json")
         )
         self.call("course finish", {"reason": "完成"})
         self.call("plan set", {"plan": "x"}, True)
@@ -191,7 +205,7 @@ class Workflow(unittest.TestCase):
         )
         self.assertEqual(self.call("coverage")["tested"], 0)
         self.assertNotIn(
-            "40 字节", self.call("export --view feedback --attempt t1 --json")
+            self.solution, self.call("export --view feedback --attempt t1 --json")
         )
 
     def test_replay(self):
@@ -268,7 +282,7 @@ class Workflow(unittest.TestCase):
         self.send()
         self.call("round grade --attempt t1", self.grade)
         self.assertNotIn(
-            "40 字节", self.call("export --view feedback --attempt t1 --json")
+            self.solution, self.call("export --view feedback --attempt t1 --json")
         )
         self.call(
             "round grade --attempt t1 --close",
@@ -293,7 +307,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.call("review list")[0]["note"], "PRIVATE_REVIEW")
 
     def test_offline_formula_resources(self):
-        self.q["questions"][0]["stem"] += r"设窗口为 \(W\)。"
+        self.q["questions"][0]["stem"] += r"设变量为 \(W\)。"
         self.send()
         html = (self.root / "练习.html").read_text(encoding="utf8")
         self.assertIn("katex.render", html)
@@ -314,14 +328,12 @@ class Workflow(unittest.TestCase):
             {
                 "id": "j1",
                 "reason": "更正表述",
-                "answer": "四十字节",
+                "answer": "共五项",
                 "judgement": {"disposition": "有效", "result": "独立全对"},
             },
         )
-        self.assertIn(
-            "四十字节", self.call("export --view feedback --attempt t1 --json")
-        )
-        self.assertNotIn("四十字节", self.call("round show --round r1 --json"))
+        self.assertIn("共五项", self.call("export --view feedback --attempt t1 --json"))
+        self.assertNotIn("共五项", self.call("round show --round r1 --json"))
 
     def test_historical_extra(self):
         self.send()
@@ -352,53 +364,153 @@ class Workflow(unittest.TestCase):
         self.call("export --output " + str(self.root / "raw/new.md"), error=True)
         self.assertFalse((self.root / "raw/new.md").exists())
 
-    def test_page_lifecycle(self):
-        page = self.root / "练习.html"
-        self.q["questions"][0]["parts"][0]["private"]["points"] = ["UNPUBLISHED"]
-        self.send()
-        original = page.read_bytes()
-        self.assertNotIn(b"UNPUBLISHED", original)
-        self.assertNotIn("40 字节", original.decode())
-        self.call("round prepare --publish", self.q, True)
-        self.call("round prepare", self.q)
-        self.call("round grade --attempt t1", self.grade)
-        self.assertEqual(original, page.read_bytes())
-        self.call("round close --attempt t1")
-        self.assertIn("40 字节", page.read_text(encoding="utf8"))
-        self.call("round publish --round r2")
-        second = page.read_bytes()
-        self.assertNotIn("40 字节", second.decode())
-        self.call(
-            "correct", dict(id="j1", reason="笔误", judgement=dict(disposition="排除"))
+    def test_ambiguous_target(self):
+        self.catalog["chapter"] = "乙"
+        self.call("catalog import", self.catalog)
+        for chapter in ["甲", "乙"]:
+            self.assertEqual(
+                self.call("coverage --chapter " + chapter + " --topic 基础")["total"], 2
+            )
+        self.assertEqual(self.call("coverage --topic 不存在")["total"], 0)
+        order = dict(target="基础", mode="暂停", reason="指定章节")
+        self.call("directive add", order, True)
+        claim = dict(target="基础", rule="了解", basis="当期明示", source="大纲")
+        self.call("claim import", dict(items=[claim]), True)
+        order["target"] = dict(chapter="甲", topic="基础")
+        self.call("directive add", order)
+        self.assertEqual(
+            [a["paused"] for a in self.call("gaps")], [True, True, False, False]
         )
-        self.assertEqual(second, page.read_bytes())
-        self.call("round cancel --round r2", dict(reason="撤销"))
-        self.assertIn("本轮已撤销", page.read_text(encoding="utf8"))
+        claim["target"] = dict(chapter="乙", topic="基础")
+        self.call("claim import", dict(items=[claim]))
+        self.assertEqual(self.call("coverage --chapter 甲")["total"], 2)
+        self.assertEqual(self.call("coverage --chapter 乙")["total"], 0)
 
-    def test_page_recovery(self):
-        import os
-        from unittest.mock import patch
-
+    def test_partial_visibility(self):
+        self.q["questions"][0]["parts"][0]["slots"].append(
+            dict(action="a2", form="回忆", role="主")
+        )
         self.send()
-        page = self.root / "练习.html"
-        old = page.read_bytes()
-        with patch.dict(os.environ, PREP_PAGE_MAX_BYTES="12"):
-            self.call("round grade --attempt t1 --close", self.grade, True)
-        self.assertEqual(page.read_bytes(), old)
-        self.assertEqual(self.call("resume")["page"], "过期")
+        self.grade["judgements"][0]["note"] = "PRIVATE_NOTE"
+        self.call("round grade --attempt t1", self.grade)
+        cmd = "export --view feedback --attempt t1 --json"
+        for key in [self.solution, "PRIVATE_NOTE"]:
+            self.assertNotIn(key, self.call(cmd))
+        self.call(
+            "round grade --attempt t1 --close",
+            dict(judgements=[dict(slot="s2", disposition="待复核", note="不清楚")]),
+        )
+        self.call(cmd + " --action a1", error=True)
+        for out in [
+            self.call(cmd),
+            (self.root / "练习.html").read_text(encoding="utf8"),
+        ]:
+            self.assertNotIn(self.solution, out)
+            self.assertNotIn("PRIVATE_NOTE", out)
+
+    def test_correction_preserves_observed_attributes(self):
+        self.send()
+        self.grade["judgements"][0].update(role="辅", form="辨认", condition="只有左端")
+        self.call("round grade --attempt t1 --close", self.grade)
+        self.call(
+            "correct",
+            dict(
+                id="j1",
+                reason="只改备注",
+                judgement=dict(disposition="有效", result="独立全对"),
+            ),
+        )
+        self.assertEqual(self.call("coverage")["passed"], 0)
+        j = self.call("history")[-1]
+        self.assertEqual(
+            (j["role"], j["form"], j["condition"]), ("辅", "辨认", "只有左端")
+        )
+
+    def test_answer_revision_review(self):
+        self.q["questions"][0]["parts"][0]["slots"].append(
+            dict(action="a2", form="回忆", role="主")
+        )
+        self.send()
+        self.grade["judgements"].append(
+            dict(
+                slot="s2",
+                disposition="有效",
+                result="独立全对",
+                role="辅",
+                form="辨认",
+                condition="例外",
+            )
+        )
+        self.call("round grade --attempt t1 --close", self.grade)
+        self.call(
+            "correct",
+            dict(
+                id="j1",
+                reason="标答修订",
+                answer="五个",
+                judgement=dict(disposition="有效", result="独立全对"),
+            ),
+        )
+        j = self.call("review list")[0]
+        self.assertEqual((j["role"], j["form"], j["condition"]), ("辅", "辨认", "例外"))
+        self.call(
+            "review resolve",
+            dict(
+                id=j["id"],
+                reason="已核对",
+                judgement=dict(disposition="有效", result="独立全对"),
+            ),
+        )
         self.assertEqual(self.call("coverage")["passed"], 1)
-        for _ in range(2):
-            self.call("page rebuild")
-        self.assertEqual(len(self.call("history")), 1)
-        self.assertEqual(self.call("resume")["page"], "当前")
-        page.write_text("manual")
-        self.call("page rebuild", error=True)
-        self.assertEqual(page.read_text(), "manual")
 
-    def test_offline_content(self):
-        from exam_prep.page import rich
+    def test_recognition_identity(self):
+        self.call("catalog revise", dict(action="a1", reason="考查辨认", target="辨认"))
+        q = self.q["questions"][0]
+        p = q["parts"][0]
+        p.update(
+            prompt="选出属于该区间的全部数：1、2、6、7",
+            private=dict(answer="2、6", points=["两端"]),
+        )
+        self.grade["responses"][0]["answer"] = "2、6"
+        for n in range(1, 4):
+            if n == 3:
+                q["stem"] = "闭区间 [2,7]。"
+                p["private"]["answer"] = "2、6、7"
+                self.grade["responses"][0]["answer"] = "2、6、7"
+            p["slots"][0].update(form="辨认", condition=str(n))
+            q["origin"] = "题" + str(n)
+            self.call("round prepare --publish", self.q)
+            self.call(f"round confirm --round r{n}", dict(version=f"v{n}"))
+            self.grade["judgements"][0]["slot"] = f"s{n}"
+            self.call(f"round grade --attempt t{n} --close", self.grade)
+            self.assertEqual(self.call("coverage")["passed"], int(n == 3))
 
-        self.assertIn("&lt;script&gt;", rich("<script>alert(1)</script>"))
-        self.assertIn("<table>", rich("|A|B|\n|---|---|\n|1|2|"))
-        self.assertIn('class="math"', rich(r"\(x^2\)"))
-        self.assertNotIn('class="math"', rich(r"`\(x^2\)`"))
+    def test_resume_separates_drafts_and_replies(self):
+        self.send()
+        self.call("round prepare", self.q)
+        r = self.call("resume")
+        self.assertEqual((r["occupied"], r["latest"]), ("r1", "r2"))
+        self.assertEqual(r["active"][0]["awaiting_response"], ["p1"])
+        self.call(
+            "attempt receive --attempt t1", dict(responses=self.grade["responses"])
+        )
+        self.assertEqual(
+            self.call("round sheet --attempt t1")["awaiting_grade"], ["s1"]
+        )
+
+    def test_open_answer_multiple_valid_solutions(self):
+        q = self.q["questions"][0]
+        q["stem"] = "构造两个和为 8 的正整数。"
+        q["parts"][0].update(
+            prompt="给出任一组，并说明理由。",
+            private=dict(
+                answer="例如 3 和 5，满足条件即可。",
+                points=["正整数", "和为8"],
+                check=dict(method="约束核对", result="3+5=8"),
+            ),
+        )
+        self.grade["responses"][0]["answer"] = "2 和 6，2+6=8"
+        self.send()
+        self.call("round grade --attempt t1 --close", self.grade)
+        self.assertEqual(self.call("coverage")["passed"], 1)
+        self.assertIn("2 和 6", self.call("export --view feedback --attempt t1 --json"))

@@ -35,7 +35,6 @@ def fields(x, required="", optional=""):
         "key",
         "origin",
         "action",
-        "target",
         "part",
         "slot",
         "chapter",
@@ -87,12 +86,26 @@ class Course(Store):
         links = defaultdict(set)
         for link in self.all("link"):
             links[link["slot"]].add(link["action"])
+        rounds = self.all("round")
+        # Compare frozen prompts even for older attempts and later-added slots.
+        prompts = {
+            (r["id"], p["key"]): (
+                q["stem"].strip(),
+                tuple(Path(image).stem for image in q["images"]),
+                p["prompt"].strip(),
+            )
+            for r in rounds
+            for q in r["questions"]
+            for p in q["parts"]
+        }
         for j in current:
+            if j["form"] == "辨认":
+                j["fingerprint"] = prompts[j["round"], j["part"]]
             for key in links[j["slot"]] | {j["action"]}:
                 evidence[key].append(j)
         graded = {j["slot"] for j in current}
         pending = {}
-        for r in self.all("round"):
+        for r in rounds:
             if r["state"] in ("已撤销", "已结案"):
                 continue
             received = self.responses(r.get("number"))
@@ -106,6 +119,9 @@ class Course(Store):
                         else "已安排未发"
                     )
         claims, orders = self.all("claim"), self.all("directive")
+        for record in claims + orders:
+            if "where" not in record and not record.get("revoked"):
+                record["where"] = self.target(record["target"], legacy=True)
         result = []
         for a in self.all("action"):
             state = replay(a["target"], evidence[a["id"]])
@@ -116,11 +132,27 @@ class Course(Store):
             result.append(a | scope(a, claims, orders, self.info.get("scene")) | state)
         return result
 
-    def target(self, key):
-        if key != "course" and not any(
-            key in (a["chapter"], a["topic"], a["id"]) for a in self.all("action")
-        ):
-            raise ValueError(f"未知对象 {key}")
+    def target(self, key, legacy=False):
+        if key == "course":
+            return {}
+        actions = self.all("action")
+        if isinstance(key, dict):
+            fields(key, "chapter", "topic")
+            if any(all(a[k] == v for k, v in key.items()) for a in actions):
+                return key
+            raise ValueError(f"未知范围 {key}")
+        if any(a["id"] == key for a in actions):
+            return {"id": key}
+        paths = {(a["chapter"], a["topic"]) for a in actions if a["topic"] == key}
+        chapters = {a["chapter"] for a in actions if a["chapter"] == key}
+        if len(paths) + len(chapters) != 1:
+            if legacy:
+                return None
+            raise ValueError("目标不存在或重名，请指定动作 ID 或 chapter、topic 路径")
+        if chapters:
+            return {"chapter": key}
+        chapter, topic = paths.pop()
+        return {"chapter": chapter, "topic": topic}
 
     def catalog(self, x):
         fields(x, "chapter topics", "source")
@@ -226,7 +258,7 @@ class Course(Store):
             return a
         if cmd == "directive add":
             fields(x, "target mode reason")
-            self.target(x["target"])
+            x["where"] = self.target(x["target"])
             choice(x, "mode", "暂停 阅读 移出 恢复 加练")
             return self.add("directive", "d", x)
         if cmd in ("directive revoke", "material retire", "clue resolve"):
@@ -251,7 +283,7 @@ class Course(Store):
                 ids.append(self.add("material", "m", item))
             elif cmd == "claim import":
                 fields(item, "target source rule basis", "scene replaces")
-                self.target(item["target"])
+                item["where"] = self.target(item["target"])
                 choice(item, "rule", "主练 明确排除 了解 未知")
                 if item["rule"] in ("明确排除", "了解") and item["basis"] != "当期明示":
                     raise ValueError("降档需要当期明示")

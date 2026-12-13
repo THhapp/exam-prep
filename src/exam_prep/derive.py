@@ -7,10 +7,22 @@ FAIL = "错或部分错"
 
 
 def scope(a, claims, directives, scene):
-    targets = {"course", a["chapter"], a["topic"], a["id"]}
-    applicable = [
-        c for c in claims if c["target"] in targets and c.get("scene", scene) == scene
+    def matches(record):
+        if "where" in record and record["where"] is None:
+            return False
+        if "where" in record:
+            return all(a[k] == v for k, v in record["where"].items())
+        return record["target"] in {"course", a["chapter"], a["topic"], a["id"]}
+
+    ambiguous = [
+        r["id"]
+        for r in claims + directives
+        if "where" in r
+        and r["where"] is None
+        and r["target"] in (a["chapter"], a["topic"])
+        and not r.get("revoked")
     ]
+    applicable = [c for c in claims if matches(c) and c.get("scene", scene) == scene]
     replaced = {c.get("replaces") for c in applicable}
     active = [c for c in applicable if c["id"] not in replaced]
     explicit = [c for c in active if c["basis"] == "当期明示" and c["rule"] != "未知"]
@@ -25,7 +37,7 @@ def scope(a, claims, directives, scene):
     paused = False
     base = group
     for d in directives:
-        if d["target"] not in targets or d.get("revoked"):
+        if not matches(d) or d.get("revoked"):
             continue
         mode = d["mode"]
         if mode in ("暂停", "阅读", "恢复"):
@@ -37,7 +49,8 @@ def scope(a, claims, directives, scene):
     return {
         "scope": "退场" if a.get("retired") else group,
         "paused": paused,
-        "conflict": len(rules) > 1,
+        "conflict": len(rules) > 1 or bool(ambiguous),
+        "ambiguous": ambiguous,
         "basis": [c["id"] for c in active],
     }
 
@@ -65,7 +78,14 @@ def replay(target, rows):
             if j["form"] == target:
                 matched = True
                 if reason == "独立全对":
-                    successes.append((attempt, j["origin"], j.get("condition")))
+                    successes.append(
+                        (
+                            attempt,
+                            j["origin"],
+                            j.get("condition"),
+                            j.get("fingerprint", j["origin"]),
+                        )
+                    )
         if errors:
             wins.clear()
             passed = False
