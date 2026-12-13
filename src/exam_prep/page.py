@@ -134,7 +134,31 @@ def inline(s):
     return "".join(chunks) + escape(s[i:])
 
 
-def rich(s):
+LABEL = re.compile(r"[^\s|][^|]{0,23}[：:]$")
+
+
+def _is_label(line):
+    return bool(LABEL.fullmatch(line.strip()))
+
+
+def _table(rows):
+    cells = []
+    for n, row in enumerate(rows):
+        if n == 1:
+            continue
+        tag = "th" if n == 0 else "td"
+        cells.append(
+            "<tr>"
+            + "".join(
+                f"<{tag}>" + inline(cell.replace(r"\|", "|")) + f"</{tag}>"
+                for cell in row
+            )
+            + "</tr>"
+        )
+    return "<table>" + "".join(cells) + "</table>"
+
+
+def _blocks(s):
     blocks = []
     lines = s.splitlines()
     i = 0
@@ -145,7 +169,9 @@ def rich(s):
             start = i
             while i < len(lines) and lines[i].strip() != "```":
                 i += 1
-            blocks.append("<pre>" + escape("\n".join(lines[start:i])) + "</pre>")
+            blocks.append(
+                ("pre", "<pre>" + escape("\n".join(lines[start:i])) + "</pre>")
+            )
             i += 1
         elif (
             line.strip().startswith("|")
@@ -160,31 +186,99 @@ def rich(s):
                 re.split(r"(?<!\\)\|", l.strip().strip("|")) for l in lines[start:i]
             ]
             if len({len(row) for row in rows}) != 1:
-                blocks.append("<pre>" + escape("\n".join(lines[start:i])) + "</pre>")
-                continue
-            table = []
-            for n, row in enumerate(rows):
-                if n == 1:
-                    continue
-                tag = "th" if n == 0 else "td"
-                table.append(
-                    "<tr>"
-                    + "".join(
-                        f"<{tag}>" + inline(cell.replace(r"\|", "|")) + f"</{tag}>"
-                        for cell in row
-                    )
-                    + "</tr>"
+                blocks.append(
+                    ("pre", "<pre>" + escape("\n".join(lines[start:i])) + "</pre>")
                 )
-            blocks.append(
-                '<div class="wide"><table>' + "".join(table) + "</table></div>"
-            )
+            else:
+                blocks.append(("table", _table(rows)))
+        elif not line.strip():
+            blocks.append(("blank",))
         else:
-            if line.count("$$") == 1:
-                while i < len(lines) and line.count("$$") == 1:
-                    line += "\n" + lines[i]
-                    i += 1
-            blocks.append(inline(line))
-    return '<div class="text">' + "\n".join(blocks) + "</div>"
+            raw = line
+            while line.count("$$") == 1 and i < len(lines):
+                line += "\n" + lines[i]
+                i += 1
+            blocks.append(("text", inline(line), raw))
+    return blocks
+
+
+def _group(blocks):
+    n = len(blocks)
+
+    def table_at(k):
+        label = None
+        while k < n and blocks[k][0] == "blank":
+            k += 1
+        if k < n and blocks[k][0] == "text" and _is_label(blocks[k][2]):
+            label = blocks[k][2]
+            k += 1
+            while k < n and blocks[k][0] == "blank":
+                k += 1
+        if k < n and blocks[k][0] == "table":
+            return label, k
+        return None, None
+
+    out = []
+    i = 0
+    while i < n:
+        label, j = table_at(i)
+        if j is None:
+            out.append(blocks[i])
+            i += 1
+            continue
+        tables = []
+        while j is not None:
+            tables.append({"label": label, "html": blocks[j][1]})
+            i = j + 1
+            label, j = table_at(i)
+        out.append(("tables", tables))
+    return out
+
+
+def _tables_html(tables):
+    if len(tables) == 1:
+        t = tables[0]
+        cap = f'<div class="cap">{inline(t["label"])}</div>' if t["label"] else ""
+        return '<div class="wide">' + cap + t["html"] + "</div>"
+    return (
+        '<div class="tables">'
+        + "".join(
+            '<div class="tbl">'
+            + (f'<div class="cap">{inline(t["label"])}</div>' if t["label"] else "")
+            + t["html"]
+            + "</div>"
+            for t in tables
+        )
+        + "</div>"
+    )
+
+
+def rich(s):
+    blocks = _group(_blocks(s))
+    parts = []
+    i = 0
+    n = len(blocks)
+    while i < n:
+        if blocks[i][0] == "tables":
+            parts.append(_tables_html(blocks[i][1]))
+            i += 1
+            continue
+        run = []
+        while i < n and blocks[i][0] != "tables":
+            block = blocks[i]
+            if block[0] == "blank":
+                if run and run[-1] != "":
+                    run.append("")
+            else:
+                run.append(block[1])
+            i += 1
+        while run and run[0] == "":
+            run.pop(0)
+        while run and run[-1] == "":
+            run.pop()
+        if run:
+            parts.append('<div class="text">' + "\n".join(run) + "</div>")
+    return '<div class="rich">' + "".join(parts) + "</div>"
 
 
 def picture(root, name):
@@ -279,7 +373,7 @@ def render(c, r):
                     + "</span>"
                 )
             anchor = f"q{n}p{i}"
-            nav.append(f'<a class="sub{cls}" href="#{anchor}">（{i}）{badge}</a>')
+            nav.append(f'<a class="sub{cls}" href="#{anchor}">{n}.{i}{badge}</a>')
             body.append(
                 f'<section id="{anchor}" class="part{cls}"><b>（{i}）</b>'
                 + rich(p["prompt"])

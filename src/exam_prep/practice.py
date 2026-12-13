@@ -7,6 +7,17 @@ from .derive import FAIL, FORMS
 
 CAUSES = "概念遗忘 原理误区 方法盲区 计算与审题失误 归因待查"
 
+PART_NUMBER = re.compile(
+    r"^([（(][0-9]+[）)])\s*(?=(?:查询|计算|写出|求出|判断|证明|列出|求解|说明|"
+    r"分析|推导|画出|绘制|化简|解释|确定|估算|比较|描述|求|证))"
+)
+
+
+def duplicated_part_number(prompt):
+    """Handwritten sub-question number followed by an explicit task."""
+    m = PART_NUMBER.match(prompt)
+    return m.group(1) if m else None
+
 
 def can_reveal(grades, slots, part):
     """Only settled judgements can disclose the solution and free-text notes."""
@@ -63,13 +74,18 @@ def paper(r, responses=None, grades=(), slots=()):
 
 class Practice(Course):
     def apply_answers(self, r):
-        answers = {
-            a["part"]: a["answer"] for a in self.all("answer") if a["round"] == r["id"]
-        }
+        answers = {a["part"]: a for a in self.all("answer") if a["round"] == r["id"]}
         for q in r["questions"]:
             for part in q["parts"]:
-                if part["key"] in answers:
-                    part["private"]["answer"] = answers[part["key"]]
+                a = answers.get(part["key"])
+                if not a:
+                    continue
+                part["private"]["answer"] = a["answer"]
+                for key in ("points", "check"):
+                    if key in a:
+                        part["private"][key] = a[key]
+                    else:
+                        part["private"].pop(key, None)
 
     def image(self, name):
         data = local(self.root, name).read_bytes()
@@ -96,7 +112,7 @@ class Practice(Course):
         if len({q["key"] for q in x["questions"]}) != len(x["questions"]):
             raise ValueError("重复题号")
         parts = set()
-        for q in x["questions"]:
+        for n, q in enumerate(x["questions"], 1):
             fields(q, "key stem parts", "origin images")
             q["images"] = [self.image(path) for path in q.get("images", [])]
             if x.get("redo"):
@@ -112,6 +128,13 @@ class Practice(Course):
                 q["origin"] = hashlib.sha256(dump(identity).encode()).hexdigest()[:20]
             for p in q["parts"]:
                 fields(p, "key prompt slots private")
+                marker = duplicated_part_number(p["prompt"])
+                if marker:
+                    raise ValueError(
+                        f"第 {n} 题小问 {p['key']} 的 prompt 以手写小问号"
+                        f"“{marker}”和任务动词开头；"
+                        "请删除该编号，多个小问请拆为独立 part 后重试"
+                    )
                 if p["key"] in parts:
                     raise ValueError("轮内小问键必须唯一")
                 parts.add(p["key"])
@@ -335,8 +358,24 @@ class Practice(Course):
             judged=[j["id"] for j in self.current() if j["round"] == r["id"]],
         )
 
+    def answer_revision(self, x, required):
+        points = x.get("points")
+        if (
+            not isinstance(points, list)
+            or not points
+            or any(not isinstance(p, str) or not p.strip() for p in points)
+        ):
+            raise ValueError("更正标答需同时提交全新的非空 points")
+        check = x.get("check")
+        if check is None:
+            if required:
+                raise ValueError("更正标答需同时提交含 method 和 result 的新 check")
+            return None
+        fields(check, "method result", "counterexample")
+        return check
+
     def correct(self, x):
-        fields(x, "id reason judgement", "answer")
+        fields(x, "id reason judgement", "answer points check")
         old = next((j for j in self.current() if j["id"] == x["id"]), None)
         if not old:
             raise ValueError("判读已失效或不存在")
@@ -345,22 +384,29 @@ class Practice(Course):
             "disposition",
             "role form result causes note score condition",
         )
+        if not x.get("answer") and ("points" in x or "check" in x):
+            raise ValueError("points 和 check 须与顶层 answer 一并提交")
         j = dict(x["judgement"], slot=old["slot"])
         for key in ("role", "form", "condition"):
             if key in old:
                 j.setdefault(key, old[key])
         j["note"] = x["reason"] + " " + j.get("note", "")
         if x.get("answer"):
-            self.add(
-                "answer",
-                "ans",
-                {
-                    "part": old["part"],
-                    "round": old["round"],
-                    "answer": x["answer"],
-                    "reason": x["reason"],
-                },
+            r = self.get(old["round"], "round")
+            part = next(
+                p for q in r["questions"] for p in q["parts"] if p["key"] == old["part"]
             )
+            check = self.answer_revision(x, "check" in part["private"])
+            answer = {
+                "part": old["part"],
+                "round": old["round"],
+                "answer": x["answer"],
+                "points": x["points"],
+                "reason": x["reason"],
+            }
+            if check is not None:
+                answer["check"] = check
+            self.add("answer", "ans", answer)
             for s in self.slots(old["round"]):
                 if s["part"] == old["part"] and s["id"] != old["slot"]:
                     other = next(

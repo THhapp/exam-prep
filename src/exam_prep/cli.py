@@ -24,6 +24,18 @@ scope show,scope diff,plan show,overview,inspect,coverage,gaps,round list,round 
 round sheet,review list,history,resume,check,stats,export""".replace("\n", "").split(
     ","
 )
+GUIDE = (
+    "用法 · prep [--course-root 目录] [--db 库] <命令> [选项]\n"
+    "载荷 · 写命令经 --input -（标准输入）或 --input 文件接收 UTF-8 JSON 对象；"
+    "init、round publish、page rebuild 不收载荷。\n"
+    "输出 · 写命令回执 JSON；读取按结果输出文本或 JSON，--json 强制 JSON；"
+    "--output 只写新文件。退出码 3 表示业务已提交、页面未更新，"
+    "修复后运行 prep page rebuild。\n"
+    "筛选 · 部分读取命令支持 --chapter --topic --action、--round 或 --attempt。\n"
+    "预览 · catalog、directive、claim 写命令支持 --preview。\n"
+    "帮助 · prep <命令> --help 查看字段、枚举与回执。\n"
+    "命令 · " + ", ".join(WRITES + READS)
+)
 
 
 def query(c, cmd, o):
@@ -238,7 +250,10 @@ def run(c, cmd, o, x):
     if cmd == "round prepare":
         return c.prepare(x, o.publish)
     if cmd in ("round publish", "round confirm", "round cancel"):
-        return c.transition(cmd, o.round, x)
+        result = c.transition(cmd, o.round, x)
+        if cmd == "round publish":
+            result["version"] = c.get(o.round, "round")["version"]
+        return result
     if cmd in ("round grade", "attempt receive", "round close"):
         if cmd == "attempt receive" and set(x) != {"responses"}:
             raise ValueError("只接收 responses")
@@ -275,40 +290,68 @@ def run(c, cmd, o, x):
 
 
 HELP = {
-    "page rebuild": "按当前轮重建练习.html，不重复提交判读。",
-    "init": "仅新库。prep --course-root . init",
-    "status set": '课程元信息，可选 phase date profile scene exam name。{"phase":"首测"}',
-    "material import": '批量材料。{"items":[{"role":"课件","path":"raw/a.pdf","segments":[{"locator":"p1"}]}]}。库外用 reference 替换 path，pairs 填已有材料 ID 数组。',
-    "material revise": '补录片段去向。{"id":"m1","segments":[{"locator":"p1","outcome":"a1"}]}',
-    "clue import": '批量线索。{"items":[{"source":"答疑","chapter":"第一章","text":"边界条件易漏"}]}。可用 action 代替 chapter。',
-    "claim import": '当期明示方可降档。rule 取 主练 明确排除 了解 未知。{"items":[{"target":"a1","rule":"了解","basis":"当期明示","source":"课堂第3页"}]}',
-    "directive add": 'mode 取 加练 暂停 阅读 移出 恢复。{"target":"course","mode":"暂停","reason":"学习者原话"}',
-    "catalog import": "目标形态 "
+    "init": "仅新库；已有文件拒绝覆盖。回执 db。不接收载荷。",
+    "page rebuild": "按当前轮重建练习.html，不重复提交判读。不接收载荷。",
+    "status set": "可选 name phase date profile scene exam；date 用 YYYY-MM-DD，scene 决定适用口径。",
+    "material import": "items[{role,path 或 reference,pairs,segments}]。path 相对课程根；库外材料用 reference；pairs 为已有材料 ID 数组；segments 项可含 locator risk checked outcome。回执 ID 数组。"
+    '示例 {"items":[{"role":"课件","path":"raw/第一章.pdf"}]}',
+    "material revise": '整组替换该材料的 segments。{"id":"m1","segments":[{"locator":"p1","outcome":"a1"}]}',
+    "material retire": '保留旧引用的退场标记。{"id":"m1","reason":"依据"}',
+    "clue import": "items[{source,text,action 或 chapter}]。回执 ID 数组。",
+    "clue resolve": '记录核查结论。{"id":"l1","reason":"结论"}。resolved 由判读计算，不等于通过。',
+    "catalog import": "按章导入动作。target 取 "
     + FORMS
-    + '。缺来源进入候选。{"chapter":"章","source":{"material":"m1","locator":"p1"},"topics":[{"title":"主题","actions":[{"key":"x","target":"应用","requirement":"给定闭区间两端，独立求出整数个数并正确计入端点"}]}]}',
-    "catalog revise": '修订或 split 动作数组。{"action":"a1","reason":"补核","target":"回忆"}',
-    "catalog link": '复核退场证据。{"id":"j1","action":"a2","reason":"原答第二步"}',
-    "plan set": '宏观安排。{"plan":"第一天阅读，第二天综合练习"}',
-    "round prepare": "--publish 生成待交付题面。主辅取 主 辅。形态 "
+    + "；缺 source 进入待核候选；批内 key 只用于映射，回执 key→动作 ID。source 为一个或多个 {material,locator}；动作可带 source、candidate、condition。"
+    '{"chapter":"章","source":{"material":"m1","locator":"p1"},"topics":[{"title":"主题","actions":[{"key":"x","target":"应用","requirement":"给定闭区间两端，独立求出整数个数并正确计入端点"}]}]}',
+    "catalog revise": "修订动作或 split 替换。改 requirement 必须用 split。"
+    '{"action":"a1","reason":"补核","target":"回忆"}',
+    "catalog link": '用当前判读 id 复核退场动作的证据。{"id":"j1","action":"a2","reason":"原答第二步"}',
+    "claim import": "items[{target,rule,basis,source,scene?,replaces?}]。rule 取 主练 明确排除 了解 未知；降档需 basis=当期明示；replaces 为被替代 claim 的 id。",
+    "directive add": "保存学习者原话。target 支持 course、动作 ID、唯一名称或 {chapter,topic}；mode 取 加练 暂停 阅读 移出 恢复。"
+    '{"target":"course","mode":"暂停","reason":"学习者原话"}',
+    "directive revoke": '撤回指令。{"id":"d1","reason":"依据"}',
+    "plan set": '保存 Markdown 正文。{"plan":"第一天阅读，第二天综合练习"}',
+    "round prepare": "必填 phase、questions。phase 为训练目的；questions[{key,stem,parts,images?,origin?}]；"
+    "images 可选，为课程内 PNG、JPEG、WebP 相对路径；origin 标同原型，redo 指向原轮次。part key 整轮唯一。"
+    "可独立作答、评阅的小问各用一个 part；同一动作可分属多个 part，同一 part 只登记一次。"
+    "公共条件与并排短表放 stem，prompt 只写本问要求，编号由程序生成。"
+    "slots[{action,role,form,condition?}]，role 取 主 辅，form 取 "
     + FORMS
-    + '。同原型沿用 question.origin，原题重做用 redo，辨认加 slot.condition，应用在 private 加 check 对象，含 method 和 result。{"phase":"首测","questions":[{"key":"Q1","stem":"写出定义","parts":[{"key":"p1","prompt":"写出闭区间的端点规则。","slots":[{"action":"a1","role":"主","form":"回忆"}],"private":{"answer":"两端都包含","points":["规则"]}}]}]}',
-    "round confirm": '--round r1 实际发出后确认。{"version":"v1"}',
-    "attempt receive": '--attempt t1。已作答 交白卷 未触达 已改阅读。{"responses":[{"part":"p1","state":"已作答","answer":"原答"}]}',
-    "round grade": "--attempt t1 [--close]。处置 有效 待复核 未触达 已改阅读 漏出 无效题。表现 独立全对 受提示完成 猜对或有疑 错或部分错。错误需 note 与 causes 数组，取 "
+    + "；辨认需 condition，应用需 private.check.method 与 result。"
+    "private.answer 为标答与必要解法，points 为采分点。--publish 生成待交付题面。回执 round version paper。"
+    '示例 {"phase":"首测","questions":[{"key":"q1","stem":"闭区间 [2,7]。","parts":[{"key":"p1","prompt":"写出端点规则。","slots":[{"action":"a1","role":"主","form":"回忆"}],"private":{"answer":"两端都包含","points":["规则"]}}]}]}',
+    "round publish": "--round r1 发布草稿，不传载荷。待实际送达后 confirm。回执含 version。",
+    "round confirm": '--round r1 实际发出后传 {"version":"v1"}；回执 attempt。',
+    "attempt receive": "只收作答。--attempt t1。"
+    '{"responses":[{"part":"p1","state":"已作答","answer":"原答"}]}。'
+    "state 取 已作答 交白卷 未触达 已改阅读；可附课程相对路径 locator。",
+    "round grade": "--attempt t1 [--close]。responses 同 attempt receive，已收的不重传；追加 extra 后先查 sheet。"
+    "judgements[{slot,disposition,result?,causes?,note?,role?,form?,condition?}]；"
+    "disposition 取 有效 待复核 未触达 已改阅读 漏出 无效题。有效时 result 取 独立全对 受提示完成 猜对或有疑 错或部分错；"
+    "错或部分错必填 causes 数组与 note，受提示完成、猜对或有疑必填 note；causes 取 "
     + CAUSES
-    + '。{"responses":[{"part":"p1","state":"已作答","answer":"原答"}],"judgements":[{"slot":"s1","disposition":"有效","result":"独立全对"}]}',
-    "correct": '以当前判读 ID 更正。{"id":"j1","reason":"纯笔误","judgement":{"disposition":"排除"}}',
-    "export": "--view topics|plan|paper|feedback|summary|study-source。题面和讲评需 --round r1。--output 新文件路径。",
-    "round sheet": "--attempt t1。responses 为已收作答，missing 为未判槽位。只补缺项。",
-    "round show": "--round r1 默认公开题面。--internal 包含答案，禁止直接交付。",
-    "round publish": "--round r1 发布草稿，不传 JSON。待交付后核实送达再 confirm。",
+    + "；非有效处置需 note 且不判正误。"
+    "交白卷仍须给有效处置，程序自动判 错或部分错（causes=[归因待查]）。"
+    "extra 追加 part action role form reason 映射，辨认补 condition。"
+    "按 part 核对原答与标答等价性，有疑义时才在 note 给出反例；能执行的穷举验算实际执行。回执 sheet 与 judged。"
+    '示例 {"responses":[{"part":"p1","state":"已作答","answer":"两端都包含"}],"judgements":[{"slot":"s1","disposition":"有效","result":"受提示完成","note":"提示端点后作答"}]}',
     "round close": "--attempt t1 所有槽位已处置后结案，无须重复交卷。待复核可继续存在。",
-    "round cancel": "--round r1 仅草稿、待交付或已发可撤销。传 reason。",
-    "resume": "occupied 为占用轮次，latest 可能为草稿。page 过期时用 page rebuild。",
-    "gaps": "主练和额外练习的缺口或待复核项，含暂停项。选题须检查 paused。",
-    "coverage": "当前主练动作数 total、有效实测 tested、形态匹配 matched、达标 passed。",
-    "check": "列出已登记但缺去向的片段及缺失附件，不能判断未登记资料。",
-    "stats": "historical 统计当前版本的错因次数，affected 按动作去重，open 为未消项错因。",
+    "round cancel": '--round r1 传 {"reason":"依据"}；仅 草稿、待交付、已发 可撤销。',
+    "correct": "用当前判读 id 更正。judgement 需 disposition（纯笔误用 排除，不产生成功），按新处置给 result 或 note。"
+    "更正标答须同时给顶层 answer 与非空 points 数组；原题有 check 时还须给全新 check（method、result，必要时 counterexample），原题无 check 时 check 可选。"
+    "未指定的实测 role、form、condition 沿用。"
+    '排除示例 {"id":"j1","reason":"笔误","judgement":{"disposition":"排除"}}；'
+    '换标答示例 {"id":"j1","reason":"原标答漏端点","judgement":{"disposition":"待复核","note":"按新标答复核"},"answer":"闭区间两端都包含","points":["端点规则"],"check":{"method":"代入端点","result":"x=2 与 x=7 均满足"}}',
+    "course finish": '结案前须无未结轮次。{"reason":"依据"}',
+    "course reopen": '重新开放课程。{"reason":"依据"}',
+    "export": "--view topics|plan|paper|feedback|summary|study-source。paper 和 feedback 需 --round 或 --attempt，只按整轮导出。--output 新文件路径。",
+    "round sheet": "--attempt t1。responses 为已收作答，missing 为未判槽位。只补缺项。",
+    "round show": "--round r1 或 --attempt t1 默认公开题面。--internal 包含答案，禁止直接交付。",
+    "resume": "接续摘要：course coverage directives page occupied latest next conflicts active review check clues。",
+    "gaps": "主练和额外练习的未达标、未测或待复核项，含暂停项。选题须检查 paused。",
+    "coverage": "只统计主练：total 动作数、tested 有效主点实测、matched 形态匹配、passed 达标。",
+    "check": "列出已登记但缺去向的片段、无来源动作、缺失附件与失联配图，不能判断未登记资料。",
+    "stats": "historical 为当前版本错因次数，affected 按动作去重，open 为未消项错因，excluded 为排除数，rounds 为有效轮数。",
     "status show": "返回课程元信息，完整接续用 resume。",
     "overview": "与 resume 共用摘要。可按章、主题或动作筛选统计。",
     "material scan": "只读扫描 raw 下的候选文件，不入库。",
@@ -322,23 +365,19 @@ HELP = {
     "inspect": "--action a1 查看实测证据、动作状态和拆分关联。",
     "round list": "列出所有轮次与状态，不含题面。",
     "review list": "返回当前待复核判读，用其 id 追加复核。",
-    "history": "按尝试顺序查看判读及历次更正。",
+    "history": "按尝试顺序查看判读及历次更正；--round、--attempt 限定。",
 }
-for name in ("claim import", "directive add"):
-    HELP[name] += (
-        ' target 支持 course、动作 ID、唯一名称或 {"chapter":"章","topic":"主题"}。'
-    )
-HELP["round grade"] += (
-    " 非有效、提示或猜对需 note。已收 responses 不重传。追加 extra 后先查 sheet。"
+HELP["claim import"] += (
+    ' target 支持 course、动作 ID、唯一名称或 {"chapter":"章","topic":"主题"}。'
 )
-HELP["correct"] += " 未指定的实测 role、form、condition 沿用前判。"
-
 HELP["review resolve"] = HELP["correct"]
 
 
 def main():
     p = argparse.ArgumentParser(
-        description="课程备考工具", epilog="命令 · " + ", ".join(WRITES + READS)
+        description="课程备考工具。",
+        epilog=GUIDE,
+        formatter_class=argparse.RawTextHelpFormatter,
     )
     p.add_argument("command", nargs="+")
     for name in (
@@ -363,19 +402,7 @@ def main():
     if "--help" in sys.argv:
         for name in sorted(WRITES + READS, key=len, reverse=True):
             if " " + name + " " in " " + " ".join(sys.argv[1:]) + " ":
-                p.epilog = (
-                    name
-                    + " · "
-                    + HELP.get(
-                        name,
-                        '{"id":"目标编号","reason":"依据"}'
-                        if name
-                        in ("directive revoke", "material retire", "clue resolve")
-                        else '{"reason":"依据"}'
-                        if name in ("round cancel", "course finish", "course reopen")
-                        else "按需提供筛选参数。",
-                    )
-                )
+                p.epilog = name + " · " + HELP[name]
                 if name in WRITES:
                     p.epilog += (
                         "\n"
@@ -387,7 +414,7 @@ def main():
                         )
                         + " 退出码 3 表示已入库，只重建页面。"
                     )
-                p.formatter_class = argparse.RawTextHelpFormatter
+                p.epilog += "\n全局约定见 prep --help。"
                 break
     o = p.parse_args()
     cmd = " ".join(o.command)

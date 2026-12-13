@@ -6,7 +6,12 @@
 
 ## 开始备考
 
-宿主需要能加载本地 Skill、读取课程文件并执行终端命令。CLI 使用 Python 3.11+ 标准库。在仓库根执行 `python -m pip install -e .` 或 `uv tool install --editable .`。确认宿主能运行 `prep --help`，再将整个 `skills/exam-prep/` 目录复制到宿主的 Skill 搜索目录。
+宿主需要能加载本地 Skill、读取课程文件并执行终端命令。CLI 使用 Python 3.11+ 标准库。将整个 `skills/exam-prep/` 复制到宿主的 Skill 搜索目录，选择一种方式安装配套 CLI。
+
+- 长期使用时，在保留的仓库根运行 `uv tool install --editable .`。先检查已有的 `prep`，避免替换其他项目使用的版本。
+- 临时试用时，在仓库根运行 `python -m venv .venv`，激活该环境并运行 `python -m pip install -e .`。让宿主在这个环境中运行 `prep`，不覆盖全局安装。
+
+在宿主中用 `prep --help` 确认命令可用。单个命令的字段和示例见 `prep <命令> --help`。
 
 1. 为课程准备独立目录，课件、作业和试卷放进只读的 `raw/`。没有历年卷、考试日期或分值也能开始。
 2. 让 Agent 在课程根工作。可以直接说「请用 exam-prep 盘点现有材料，给我核对已知考试要求、未知信息和训练范围。先不要出题。」

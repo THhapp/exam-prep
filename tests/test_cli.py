@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 import subprocess
@@ -254,6 +255,42 @@ class Workflow(CliCase):
         self.call("round prepare --publish", self.q, True)
         self.assertEqual(self.call("round list"), [])
 
+    def test_duplicate_prompt_number(self):
+        q = self.q["questions"][0]
+        q["parts"][0]["prompt"] = "(1) 计算区间内整数个数？"
+        self.call("round prepare --publish", self.q, True)
+        self.assertEqual(self.call("round list"), [])
+        q["parts"][0]["prompt"] = "（2）计算区间内整数个数？"
+        self.call("round prepare --publish", self.q, True)
+        q["parts"][0]["prompt"] = "计算区间内整数个数？"
+        self.send()
+
+    def test_duplicate_prompt_number_multipart(self):
+        import copy
+
+        q = self.q["questions"][0]
+        q["parts"].append(dict(copy.deepcopy(q["parts"][0]), key="p2"))
+        q["parts"][1]["prompt"] = "（2）说明第二个小问的理由。"
+        self.call("round prepare --publish", self.q, True)
+        q["parts"][1]["prompt"] = "说明第二个小问的理由。"
+        self.send()
+
+    def test_prompt_number_lookalikes(self):
+        q = self.q["questions"][0]
+        prompts = [
+            "(2, 3) 内的整数个数。",
+            "(1) $x^2$ 的系数。",
+            "(1) `total` 的值。",
+            "```\n(1) total = 2\n```",
+            "(1) 中的常数项。",
+            "(1) 正确 (2) 错误",
+            "原文：（1）区间内有几个整数？",
+        ]
+        for prompt in prompts:
+            q["parts"][0]["prompt"] = prompt
+            self.call("round prepare", self.q)
+        self.assertEqual(len(self.call("round list")), len(prompts))
+
     def test_clues(self):
         self.call(
             "clue import",
@@ -329,11 +366,88 @@ class Workflow(CliCase):
                 "id": "j1",
                 "reason": "更正表述",
                 "answer": "共五项",
+                "points": ["写出五项"],
+                "check": {"method": "逐项列出", "result": "1、2、3、4、5"},
                 "judgement": {"disposition": "有效", "result": "独立全对"},
             },
         )
         self.assertIn("共五项", self.call("export --view feedback --attempt t1 --json"))
-        self.assertNotIn("共五项", self.call("round show --round r1 --json"))
+        part = self.call("round show --round r1 --internal")["questions"][0]["parts"][0]
+        self.assertEqual(part["private"]["answer"], "共五项")
+        self.assertEqual(part["private"]["points"], ["写出五项"])
+        self.assertEqual(
+            part["private"]["check"],
+            {"method": "逐项列出", "result": "1、2、3、4、5"},
+        )
+
+    def test_answer_revision_requires_complete_replacement(self):
+        self.send()
+        self.call("round grade --attempt t1 --close", self.grade)
+        base = {
+            "id": "j1",
+            "reason": "标答修订",
+            "answer": "六个",
+            "judgement": {"disposition": "有效", "result": "独立全对"},
+        }
+        for extra in (
+            {},
+            {"points": []},
+            {"points": ["六"]},
+            {"points": ["六"], "check": {"method": "枚举"}},
+            {"points": ["六"], "check": {"method": "枚举", "result": ""}},
+        ):
+            self.call("correct", dict(base, **extra), True)
+        self.call(
+            "correct",
+            {
+                "id": "j1",
+                "reason": "误改",
+                "points": ["六"],
+                "check": {"method": "枚举", "result": "1~6"},
+                "judgement": {"disposition": "排除"},
+            },
+            True,
+        )
+        self.assertEqual(self.call("history")[-1]["disposition"], "有效")
+        self.assertEqual(self.call("coverage")["passed"], 1)
+
+    def test_answer_revision_without_check(self):
+        part = self.q["questions"][0]["parts"][0]
+        part["slots"][0]["form"] = "回忆"
+        del part["private"]["check"]
+        self.send()
+        self.call("round grade --attempt t1 --close", self.grade)
+        base = {
+            "id": "j1",
+            "reason": "标答修订",
+            "answer": "六个",
+            "judgement": {"disposition": "有效", "result": "独立全对"},
+        }
+        self.call("correct", dict(base, points=["六"], check={}), True)
+        self.call("correct", dict(base, points=["六"]))
+        part = self.call("round show --round r1 --internal")["questions"][0]["parts"][0]
+        self.assertEqual(part["private"]["points"], ["六"])
+        self.assertNotIn("check", part["private"])
+
+    def test_old_answer_revision_drops_points_and_check(self):
+        self.send()
+        self.call("round grade --attempt t1 --close", self.grade)
+        body = {
+            "part": "p1",
+            "round": "r1",
+            "answer": "旧版答案",
+            "reason": "旧记录",
+        }
+        with contextlib.closing(sqlite3.connect(self.path)) as db:
+            db.execute(
+                "insert into records(id,kind,body) values(?,?,?)",
+                ("ans1", "answer", json.dumps(body, ensure_ascii=False)),
+            )
+            db.commit()
+        part = self.call("round show --round r1 --internal")["questions"][0]["parts"][0]
+        self.assertEqual(part["private"]["answer"], "旧版答案")
+        self.assertNotIn("points", part["private"])
+        self.assertNotIn("check", part["private"])
 
     def test_historical_extra(self):
         self.send()
@@ -448,6 +562,8 @@ class Workflow(CliCase):
                 id="j1",
                 reason="标答修订",
                 answer="五个",
+                points=["写出五项"],
+                check={"method": "枚举", "result": "1,2,3,4,5"},
                 judgement=dict(disposition="有效", result="独立全对"),
             ),
         )
@@ -462,6 +578,33 @@ class Workflow(CliCase):
             ),
         )
         self.assertEqual(self.call("coverage")["passed"], 1)
+
+    def test_review_resolve_revises_answer(self):
+        self.send()
+        self.call("round grade --attempt t1 --close", self.grade)
+        self.call(
+            "correct",
+            {"id": "j1", "reason": "争议", "judgement": {"disposition": "待复核"}},
+        )
+        self.call(
+            "review resolve",
+            {
+                "id": "j2",
+                "reason": "核对标答",
+                "answer": "共五项",
+                "points": ["含两端"],
+                "check": {"method": "重算", "result": "2、3、4、5、6"},
+                "judgement": {"disposition": "有效", "result": "独立全对"},
+            },
+        )
+        self.assertEqual(self.call("review list"), [])
+        self.assertEqual(self.call("coverage")["passed"], 1)
+        part = self.call("round show --round r1 --internal")["questions"][0]["parts"][0]
+        self.assertEqual(part["private"]["answer"], "共五项")
+        self.assertEqual(part["private"]["points"], ["含两端"])
+        self.assertEqual(
+            part["private"]["check"], {"method": "重算", "result": "2、3、4、5、6"}
+        )
 
     def test_recognition_identity(self):
         self.call("catalog revise", dict(action="a1", reason="考查辨认", target="辨认"))

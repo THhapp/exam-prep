@@ -18,9 +18,9 @@ compatibility: Requires Python 3.11+, the prep CLI with page rebuild support, lo
 |---|---|
 | 初次盘点、补充材料或调整范围 | 读 [材料与范围](references/raw-and-topics.md)，查看 check 与 conflicts。增量只复核受影响对象 |
 | 安排进度 | 核对范围后用 plan set 保存 Markdown 安排，与核对清单分开交付。有日期按天，否则按顺序，默认不排小时。按要求预留自主阅读和缓冲，确认节奏再练 |
-| 准备题目 | 读 [出题规程](references/question-authoring.md)。用 gaps 找候选，跳过 paused，优先处理学习者指定目标。摸底、首测、补漏、综合复测按需交错 |
+| 准备题目 | 读 [出题规程](references/question-authoring.md)。按 gaps 和学习者目标选题，跳过暂停项。可分答分评的任务各用一个 part，编号交给程序 |
 | 待交付 | 按 [送达规程](references/question-authoring.md#送达与接续) 核对原对话、题面与版本，已发才确认，不重复发题 |
-| 已发、批改中、提交作答或更正 | 读 [评阅规程](references/grading.md)，查对应 round sheet，按小问补缺。可以只评本次指定部分 |
+| 已发、批改中、提交作答或更正 | 读 [评阅规程](references/grading.md)，查对应 round sheet，按小问核对原答和判定依据。可以只评本次指定部分 |
 | 查看进度或决定下一轮 | 查 `prep coverage` 和 `prep gaps`，按下方规则区分待办与复测 |
 | 指定复习材料 | 按明确要求整合原始材料与 `prep export --view study-source`。后者可能含未发题和答案，不直接交付。原答另查 round sheet。阅读、自评和答疑不晋级 |
 | 考后 | 读 [复盘规程](references/post-exam-review.md) |
@@ -39,7 +39,7 @@ compatibility: Requires Python 3.11+, the prep CLI with page rebuild support, lo
 
 ## 执行与恢复
 
-字段与例子查 `prep <命令> --help`。需要载荷时用 UTF-8 JSON 对象经 `--input -` 传入。init、round publish、page rebuild 不接收载荷，round close 可直接带 --attempt。禁止手写 SQL 修改进度或另维护动态台账。
+字段、枚举和回执查 `prep <命令> --help`，不需要阅读源码。需要载荷时用 UTF-8 JSON 对象经 `--input -` 传入。init、round publish、page rebuild 不接收载荷，round close 可直接带 --attempt。禁止手写 SQL 修改进度或另维护动态台账。
 
 - 业务校验失败先修正输入。回执中断先查 resume、round list、sheet 或 history，确认未写入再重试。
 - 退出码 3 且 committed=true 表示业务已入库。页面过期或缺失时处理提示的问题，执行 `prep page rebuild`。遇到人工同名文件停止覆盖。不要重复提交业务命令。

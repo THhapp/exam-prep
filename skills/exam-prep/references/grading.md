@@ -1,6 +1,8 @@
 # 作答、判读与复核
 
-用 `prep round sheet --attempt t1` 取 responses 和 missing，再用 `prep round show --round r1 --internal` 核对原题、采分点和图。内部视图不直接交付。一次作答对应一个小问，每问可有多个动作，每个动作在该问上占一个槽位。
+用 `prep round sheet --attempt t1` 取 responses 和 missing，再用 `prep round show --round r1 --internal` 核对原题、采分点和图。内部视图不直接交付。一次作答对应一个 part，每问可有多个动作，每个动作在该 part 上占一个槽位。
+
+逐问按题设核对原答。不同解法可接受，但须满足全部约束。样例结果相同不能证明通用解法等价。对可疑差异，用边界值或反例验证，必要时回看手写原件。仍无法确认就挂待复核。只在影响判定时给出关键验证结果，正确项无需重复验算过程。
 
 - awaiting_response 是待收小问，按 part 收一次原答。
 - awaiting_grade 是已收未评的槽位，按 slot 逐个判读。missing 包含两类待办的槽位详情。
@@ -24,7 +26,7 @@
 1. 只收答卷用 `prep attempt receive --attempt t1`。边收边评用 `prep round grade --attempt t1` 一并提交 responses 与 judgements。计划外动作先用 round grade 的 extra 数组登记 part、action、role、form、reason，辨认补 condition，再取新槽位。分批提交不带 --close。
 2. 按首处可归责偏差记录，独立核对后续推演。部分得分不替代达标证据。错误必须给 causes 和 note。原因未明用归因待查。受提示、猜对及非有效处置给 note。实际主辅、形态或条件与计划不符时显式登记。辅点成功不能消除缺口。
 3. 每个槽位都有处置才用 round grade --close 或 round close。待复核可以结案，review list 单独跟进。已达标与仍有待复核可并存。
-4. 用 correct 或 review resolve 提供当前判读 id、reason 和完整替代 judgement。实测 role、form、condition 未改时沿用。其余按新处置重新给出。纯笔误用排除，不产生成功。更正标答可附顶层 answer，须重新核查评分依据和验算，其他有效槽位转待复核。不要把旧 points、check 当作新标答的核验结果。
+4. 用 correct 或 review resolve 提供当前判读 id、reason 和完整替代 judgement。实测 role、form、condition 未改时沿用。其余按新处置重新给出。纯笔误用排除，不产生成功。更正标答必须给顶层 answer、新的非空 points 数组。原有 check 时同步替换 check 对象（method、result，必要时 counterexample），不得沿用旧 points、check。其他有效槽位转待复核。
 5. 改判后重查 review list 和 coverage。复核同问其他动作时用最新判读 ID。用 inspect 查看现行证据，history 仅追溯版本，更正不算新一次尝试。
 
 ## 对话与页面

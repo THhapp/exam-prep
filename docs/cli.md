@@ -1,6 +1,6 @@
 # prep 第二代使用与数据约定
 
-`prep --course-root <课程根> <命令>` 默认使用该目录的 `_agent/prep/prep.db`。省略课程根时使用当前目录。自定义 `--db` 位置请同时传课程根。只有 init 新建，既有文件拒绝覆盖。init、round publish 和 page rebuild 不收载荷，round close 可直接指定 --attempt。其余需要输入的命令接收 UTF-8 JSON 对象，用 `--input -` 或 `--input <文件>`。正文默认直接输出，--json 强制 JSON 字符串，--output 仅写新文件。命令失败检查标准错误。写入以单个命令为事务，校验失败时整批撤销。退出码 3 表示数据库已提交，见下文页面恢复，附件孤儿由 check 报告。
+`prep --course-root <课程根> <命令>` 默认使用该目录的 `_agent/prep/prep.db`。省略课程根时使用当前目录。自定义 `--db` 位置请同时传课程根。只有 init 新建，既有文件拒绝覆盖。init、round publish 和 page rebuild 不收载荷，round close 可直接指定 --attempt。其余需要输入的命令接收 UTF-8 JSON 对象，用 `--input -` 或 `--input <文件>`。正文默认直接输出，--json 强制 JSON 字符串，--output 仅写新文件。命令失败检查标准错误。写入以单个命令为事务，校验失败时整批撤销。退出码 3 表示数据库已提交，见下文页面恢复，附件孤儿由 check 报告。每个命令的必填字段、可选字段、枚举和回执用 `prep <命令> --help` 查看，不需要阅读源码。
 
 ## 按工作顺序调用
 
@@ -11,9 +11,9 @@
 | 训练范围 | catalog import 按章导入，show 查询。每个动作自动得到稳定 ID，局部 key 在批内唯一。source 可为一个或多个 material 与 locator 对象。claim import 登记口径，list 回查。target 用 course、章名、主题名或动作 ID，名称写入时绑定范围。旧记录若无法区分重名目标，会在 ambiguous 中列出并暂停应用，需按原意明确重登。重名主题用 {"chapter":"章名","topic":"主题名"}，章级可只给 chapter。course 和动作 ID 优先于同名标题。场景缺省为通用。只有适用于当期的权威明示能降档，包括正式大纲 |
 | 调整 | directive add 保存学习者原意，revoke 用 id、reason 撤回。scope show 给出现行范围，scope diff 查询变更。写入前用 --preview 预览。catalog revise 的 split 使用新动作数组，即使只有一项也可替换旧要求。catalog link 逐条复核退场证据 |
 | 计划 | clue import/list/resolve 登记或关闭线索。plan set/show 保存人工安排的 Markdown 正文。overview、coverage、gaps、inspect 支持 --chapter、--topic、--action。暂停只影响排程，仍计入分母 |
-| 发题 | round prepare 可加 --publish，或另用 round publish --round r1。配图用 questions[].images 相对路径数组。每轮内 part 的 key 唯一。重做传 redo 指向原轮次并沿用题号。修改已准备的题面时先 cancel 写明 reason，再 prepare 新版本。实际送达后 round confirm --round r1 提交 version |
-| 评阅 | round list/show 查看，show 加 --internal 才显示评分依据。round sheet --attempt t1 取待评槽位。attempt receive 可分批提交。round grade 的 extra 数组按 part、action、role、form、reason 追加事后映射，先入库再取批改单。最后一次带 --close 或单独 round close --attempt t1。交白卷仍需提供有效处置 |
-| 纠错 | review list 查存疑，review resolve 与 correct 用当前判读 ID、reason 和替代 judgement。更正标准答案同时提供顶层 answer，同问其余有效判读回到待复核。history 保留历次版本。stats 显示错因、实练次数与覆盖 |
+| 发题 | round prepare 可加 --publish，或另用 round publish --round r1。配图用 questions[].images 相对路径数组。每轮内 part 的 key 唯一。可独立作答、独立评阅的小问各用一个 part；同一动作可分属多个 part，在每个 part 中只登记一次。公共条件、单位和并排短表放 stem，prompt 只写本问要求。题号与小问号由程序生成，stem、prompt 不手写编号。重做传 redo 指向原轮次并沿用原题 key。修改已准备的题面时先 cancel 写明 reason，再 prepare 新版本。publish 与 prepare 回执均含 version，实际送达后 round confirm --round r1 提交 |
+| 评阅 | round list/show 查看，show 加 --internal 才显示评分依据。round sheet --attempt t1 取待评槽位。attempt receive 可分批提交。round grade 的 extra 数组按 part、action、role、form、reason 追加事后映射，先入库再取批改单。最后一次带 --close 或单独 round close --attempt t1。评阅按 part 核对原答与标答的等价性，有疑义时用反例或代入结果核查。交白卷仍需提供有效处置 |
+| 纠错 | review list 查存疑，review resolve 与 correct 用当前判读 ID、reason 和替代 judgement。更正标准答案必须同时提供顶层 answer、新的非空 points 数组。原有 check 时同步替换 check（method、result），不得沿用旧核验。同问其余有效判读回到待复核。history 保留历次版本。stats 显示错因、实练次数与覆盖 |
 | 交付 | export --view 取 topics、plan、paper、feedback、summary 或内部 study-source。paper 和 feedback 传 --round 或 --attempt，保存 Markdown 时配图随文复制。讲评不提前展开未交齐的共享题。course finish/reopen 带 reason。结束课程不删除资料 |
 
 写入示例见各命令 --help 及下方合成流程。回执丢失先查 resume、round list 或 history，禁止自动重发。手写答卷可提供课程相对路径 locator，另给 answer 摘要便于讲评。仅把已确认可以公开的文字放入 stem、prompt 和题图。程序无法保证题意唯一、图片语义或验算结论正确。
@@ -24,7 +24,7 @@
 - coverage 只统计当前主练。total 为动作总数，tested 为有效主点实测数，matched 为至少一次形态匹配的实测数，passed 为当前通过数。后两者不能混用。gaps 含主练及额外练习的未通过或待复核项，选题排除 paused。恢复只解除暂停，移出须撤回原指令。
 - stats 的 historical 按当前版本的错因次数计，affected 按动作去重，open 为当前未消项错因，excluded 为排除数，rounds 为有有效判读的轮数。全部版本查 history。--round 与 --attempt 限定判读记录，不能把整体动作状态当作当轮统计。
 - export 的 paper、feedback 只按整轮导出，拒绝章节、主题与动作过滤。study-source 为内部素材，可能包含未发布答案，无完整 responses。原答用 round sheet 回取。--output 仅用于读取命令，不能覆盖原件、工作层或现有文件。
-- 作答状态、判读处置、有效表现及异常组合见 [评阅规程](../skills/exam-prep/references/grading.md)。missing 是未评槽位，awaiting_response 是待收小问，awaiting_grade 是已交未评槽位。接收后不重传同一小问。更正沿用未显式变更的实测形态、主辅和条件。更正 answer 不会自动重写 points 和 check。
+- 作答状态、判读处置、有效表现及异常组合见 [评阅规程](../skills/exam-prep/references/grading.md)。missing 是未评槽位，awaiting_response 是待收小问，awaiting_grade 是已交未评槽位。接收后不重传同一小问。更正沿用未显式变更的实测形态、主辅和条件。
 
 ## 合成流程
 
