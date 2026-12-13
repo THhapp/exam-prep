@@ -108,6 +108,9 @@ class Workflow(CliCase):
             "correct",
             {"id": "j1", "reason": "争议", "judgement": {"disposition": "待复核"}},
         )
+        h = self.call("history")[-1]
+        self.assertEqual(h["revision_reason"], "争议")
+        self.assertFalse(h.get("note"))
         self.assertEqual(len(self.call("review list")), 1)
         self.call(
             "review resolve",
@@ -118,9 +121,18 @@ class Workflow(CliCase):
                     "disposition": "有效",
                     "result": "错或部分错",
                     "causes": ["概念遗忘", "原理误区"],
+                    "note": "复核评语",
                 },
             },
         )
+        h = self.call("history")[-1]
+        self.assertEqual(h["revision_reason"], "错算")
+        self.assertEqual(h["note"], "复核评语")
+        feedback = self.call("export --view feedback --attempt t1 --json")
+        html = (self.root / "练习.html").read_text(encoding="utf8")
+        for output in (feedback, html):
+            self.assertNotIn("错算", output)
+            self.assertIn("复核评语", output)
         self.assertEqual(len(self.call("stats")["open"]), 2)
         self.call(
             "correct",
@@ -128,6 +140,60 @@ class Workflow(CliCase):
         )
         self.assertEqual(self.call("coverage")["tested"], 0)
         self.assertEqual(len(self.call("history")), 4)
+
+    def test_revision_reason_stays_internal(self):
+        self.send()
+        self.call("round grade --attempt t1 --close", self.grade)
+        self.call(
+            "correct",
+            {
+                "id": "j1",
+                "reason": "INTERNAL_REASON",
+                "judgement": {
+                    "disposition": "有效",
+                    "result": "错或部分错",
+                    "causes": ["计算与审题失误"],
+                    "note": "PUBLIC_NOTE",
+                },
+            },
+        )
+        h = self.call("history")[-1]
+        self.assertEqual(h["revision_reason"], "INTERNAL_REASON")
+        self.assertEqual(h["note"], "PUBLIC_NOTE")
+        for output in (
+            self.call("export --view feedback --attempt t1 --json"),
+            (self.root / "练习.html").read_text(encoding="utf8"),
+        ):
+            self.assertNotIn("INTERNAL_REASON", output)
+            self.assertIn("PUBLIC_NOTE", output)
+        self.call(
+            "correct",
+            {
+                "id": "j2",
+                "reason": "INTERNAL_NO_NOTE",
+                "judgement": {
+                    "disposition": "有效",
+                    "result": "错或部分错",
+                    "causes": ["计算与审题失误"],
+                },
+            },
+            True,
+        )
+        self.assertEqual(self.call("history")[-1]["revision_reason"], "INTERNAL_REASON")
+        self.call(
+            "correct",
+            {
+                "id": "j2",
+                "reason": "INTERNAL_RECHECK",
+                "judgement": {"disposition": "有效", "result": "独立全对"},
+            },
+        )
+        h = self.call("history")[-1]
+        self.assertEqual(h["revision_reason"], "INTERNAL_RECHECK")
+        self.assertFalse(h.get("note"))
+        feedback = self.call("export --view feedback --attempt t1 --json")
+        self.assertNotIn("INTERNAL_RECHECK", feedback)
+        self.assertIn("独立全对", feedback)
 
     def test_scope(self):
         d = {"mode": "移出", "target": "a1", "reason": "明确指令"}

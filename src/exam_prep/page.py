@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .derive import FAIL
-from .practice import can_reveal
+from .practice import can_reveal, public_note
 
 DIR = Path(__file__).parent
 NAME = "练习.html"
@@ -307,7 +307,7 @@ def feedback(p, a, js, complete, slots):
     notes = ""
     if complete and can_reveal(js, slots, p["key"]):
         answer = p["private"]["answer"]
-        notes = "".join(rich(j["note"]) for j in js if j.get("note"))
+        notes = "".join(rich(n) for n in map(public_note, js) if n)
     first, _, rest = answer.partition("\n\n")
     solution = (
         rich(first) + "<details><summary>详细解答</summary>" + rich(rest) + "</details>"

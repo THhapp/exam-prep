@@ -32,5 +32,5 @@
 ## 送达与接续
 
 1. 仅备题用 `prep round prepare`，有占用轮次时只存草稿。发新卷用 `prep round prepare --publish`，已有草稿用 `prep round publish --round r1`。发布前复核范围和暂停指令。修改草稿或待交付题面先用 `prep round cancel --round r1` 写明 reason，再准备新卷。
-2. 对话只发公开 paper 和附图。接续时用 `prep round show --round r1` 核对实际送达内容。确认未发才发送，无法确认时先核实。不凭页面存在判断已送达。
+2. 发卷时在对话中完整呈现公开 paper 和附图，保留作答要求。选题理由、拟考动作、验算过程留在内部，避免提前提示解法。接续时用 `prep round show --round r1` 核对实际送达内容。确认未发才发送，无法确认时先核实。不凭页面存在判断已送达。
 3. 实际送达后用 `prep round confirm --round r1 --input -` 传入 `{"version":"v1"}`。版本取自 prepare 或 publish 回执，也可查 `prep resume` 中对应的 active 项。若本次回复后才能送达，下回合先补确认，再用返回的 attempt 收卷。

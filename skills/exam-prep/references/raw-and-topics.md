@@ -28,4 +28,4 @@
 
 逐问反查作业、例题、真题和重点。用 `prep material revise` 整组替换 segments，保留其他片段，outcome 写动作编号、待核原因、重复出处或不训练的依据。用 `prep check` 查已登记的缺口，另查目录外图页和捆绑动作。空清单不能证明无遗漏。
 
-用 `prep export --view topics` 交付章节、动作、训练范围和验收形态，另列未知信息与冲突。计划单独交付。补材料时只复核受影响对象。改变要求用 `prep catalog revise` 的 split 替换，退场保留历史。仅有原答独立步骤支撑才用 `prep catalog link` 复核关联。变更后重查范围和进度。
+用 `prep export --view topics` 交付章节、动作、训练范围和验收形态，另列未知信息与冲突。按需汇总材料数量、可读性和范围变化，指出哪些缺失会影响判断。计划单独交付。补材料时只复核受影响对象。改变要求用 `prep catalog revise` 的 split 替换，退场保留历史。仅有原答独立步骤支撑才用 `prep catalog link` 复核关联。变更后重查范围和进度。

@@ -9,6 +9,7 @@
 1. 在仓库根执行全量测试（PowerShell 用 `$env:PYTHONPATH="src"; python -m unittest discover -s tests -v`，POSIX 用 `PYTHONPATH=src python -m unittest discover -s tests -v`），再从构建的 wheel 验证题面、评阅和断网公式渲染。确认源码目录之外也能读取模板与资源。
 2. 公式资源来自 KaTeX 0.16.25 的 npm 分发包。升级时将原包的 `dist/katex.min.js` 和 `LICENSE` 一同放入 `src/exam_prep/vendor/`，许可证命名为 `KaTeX-LICENSE.txt`。同步更新使用约定中的版本号。
 3. 备考行为有变化时，先核对 [Skill 入口](../skills/exam-prep/SKILL.md) 和对应参考规程，再核对 README 与 CLI 帮助。用安装副本和 `prep` 在仓库外接续一轮练习，确认无需读取仓库文档。同步后逐文件校验安装副本。
-4. 检查待推送的全部提交。排除本地课程、生成页、附件、个人路径和密钥。
+4. 用同一份合成记录检验不同阅读目的。进度报告应便于判断下一步，评阅应能定位偏差。另按两个不同请求生成材料，核对内容和结构是否随用途变化，相关的练习历史得到保留，无关的操作流水不进入正文。
+5. 检查待推送的全部提交。排除本地课程、生成页、附件、个人路径和密钥。
 
 [实战评估](field-evaluation.md) 保留设计依据。实际命令见 [使用约定](cli.md)。

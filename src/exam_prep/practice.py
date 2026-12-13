@@ -29,6 +29,13 @@ def can_reveal(grades, slots, part):
     )
 
 
+def public_note(j):
+    """Public note. Legacy revisions may have the internal reason mixed into it."""
+    if j.get("previous") and "revision_reason" not in j:
+        return ""
+    return j.get("note", "")
+
+
 def paper(r, responses=None, grades=(), slots=()):
     lines = []
     for n, q in enumerate(r["questions"], 1):
@@ -45,12 +52,10 @@ def paper(r, responses=None, grades=(), slots=()):
                 a = responses[p["key"]]
                 selected = [j for j in grades if j["part"] == p["key"]]
                 reveal = can_reveal(selected, slots, p["key"])
-                notes = [
-                    j["note"]
-                    if reveal and j.get("note")
-                    else j.get("result", j["disposition"])
-                    for j in selected
-                ]
+                notes = []
+                for j in selected:
+                    note = public_note(j) if reveal else ""
+                    notes.append(note or j.get("result", j["disposition"]))
                 solution = p["private"]["answer"] if reveal else "暂不判定"
                 cells = [
                     a.get(
@@ -244,7 +249,7 @@ class Practice(Course):
             "missing": pending,
         }
 
-    def judge(self, r, j, previous=None):
+    def judge(self, r, j, previous=None, revision_reason=None):
         fields(j, "slot disposition", "role form result causes note score condition")
         choice(j, "disposition", "有效 待复核 未触达 已改阅读 漏出 无效题 排除")
         s = next((s for s in self.slots(r["id"]) if s["id"] == j["slot"]), None)
@@ -277,13 +282,13 @@ class Practice(Course):
         elif (
             "result" in j
             or "causes" in j
-            or not j.get("note")
+            or (not j.get("note") and not revision_reason)
             or j["disposition"] == "排除"
             and not previous
             or j["disposition"] in ("未触达", "已改阅读")
             and state != j["disposition"]
         ):
-            raise ValueError("非有效处置须与作答一致，附 note 且不判正误")
+            raise ValueError("非有效处置须与作答一致，初判需 note，且不判正误")
         if (
             previous is None
             and self.db.execute(
@@ -291,6 +296,8 @@ class Practice(Course):
             ).fetchone()
         ):
             raise ValueError("已有判读，请用 correct " + s["id"])
+        if revision_reason:
+            j["revision_reason"] = revision_reason
         self.db.execute(
             "insert into judgements(attempt,slot,previous,body) values(?,?,?,?)",
             (r["number"], s["id"], previous, dump(j)),
@@ -390,7 +397,6 @@ class Practice(Course):
         for key in ("role", "form", "condition"):
             if key in old:
                 j.setdefault(key, old[key])
-        j["note"] = x["reason"] + " " + j.get("note", "")
         if x.get("answer"):
             r = self.get(old["round"], "round")
             part = next(
@@ -402,7 +408,6 @@ class Practice(Course):
                 "round": old["round"],
                 "answer": x["answer"],
                 "points": x["points"],
-                "reason": x["reason"],
             }
             if check is not None:
                 answer["check"] = check
@@ -423,9 +428,14 @@ class Practice(Course):
                                     if k in other
                                 },
                                 "disposition": "待复核",
-                                "note": x["reason"],
                             },
                             int(other["id"][1:]),
+                            revision_reason=x["reason"],
                         )
-        self.judge(self.get(old["round"], "round"), j, int(old["id"][1:]))
+        self.judge(
+            self.get(old["round"], "round"),
+            j,
+            int(old["id"][1:]),
+            revision_reason=x["reason"],
+        )
         return self.actions()

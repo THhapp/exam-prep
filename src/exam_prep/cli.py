@@ -330,18 +330,19 @@ HELP = {
     "disposition 取 有效 待复核 未触达 已改阅读 漏出 无效题。有效时 result 取 独立全对 受提示完成 猜对或有疑 错或部分错；"
     "错或部分错必填 causes 数组与 note，受提示完成、猜对或有疑必填 note；causes 取 "
     + CAUSES
-    + "；非有效处置需 note 且不判正误。"
+    + "；初判非有效处置需 note 且不判正误。"
     "交白卷仍须给有效处置，程序自动判 错或部分错（causes=[归因待查]）。"
     "extra 追加 part action role form reason 映射，辨认补 condition。"
     "按 part 核对原答与标答等价性，有疑义时才在 note 给出反例；能执行的穷举验算实际执行。回执 sheet 与 judged。"
     '示例 {"responses":[{"part":"p1","state":"已作答","answer":"两端都包含"}],"judgements":[{"slot":"s1","disposition":"有效","result":"受提示完成","note":"提示端点后作答"}]}',
     "round close": "--attempt t1 所有槽位已处置后结案，无须重复交卷。待复核可继续存在。",
     "round cancel": '--round r1 传 {"reason":"依据"}；仅 草稿、待交付、已发 可撤销。',
-    "correct": "用当前判读 id 更正。judgement 需 disposition（纯笔误用 排除，不产生成功），按新处置给 result 或 note。"
+    "correct": "用当前判读 id 更正。顶层 reason 只存内部 history 的 revision_reason，不写入公开 note。"
+    "judgement 需 disposition（纯笔误用 排除，不产生成功）；有效时按新处置给 result，错或部分错、受提示完成、猜对或有疑须显式给公开 note，独立全对可省略；非有效处置可只给 reason。"
     "更正标答须同时给顶层 answer 与非空 points 数组；原题有 check 时还须给全新 check（method、result，必要时 counterexample），原题无 check 时 check 可选。"
-    "未指定的实测 role、form、condition 沿用。"
+    "未指定的实测 role、form、condition 沿用；同问其余有效判读自动转待复核，只存 revision_reason。"
     '排除示例 {"id":"j1","reason":"笔误","judgement":{"disposition":"排除"}}；'
-    '换标答示例 {"id":"j1","reason":"原标答漏端点","judgement":{"disposition":"待复核","note":"按新标答复核"},"answer":"闭区间两端都包含","points":["端点规则"],"check":{"method":"代入端点","result":"x=2 与 x=7 均满足"}}',
+    '换标答示例 {"id":"j1","reason":"原标答漏端点","judgement":{"disposition":"待复核"},"answer":"闭区间两端都包含","points":["端点规则"],"check":{"method":"代入端点","result":"x=2 与 x=7 均满足"}}',
     "course finish": '结案前须无未结轮次。{"reason":"依据"}',
     "course reopen": '重新开放课程。{"reason":"依据"}',
     "export": "--view topics|plan|paper|feedback|summary|study-source。paper 和 feedback 需 --round 或 --attempt，只按整轮导出。--output 新文件路径。",
@@ -365,7 +366,7 @@ HELP = {
     "inspect": "--action a1 查看实测证据、动作状态和拆分关联。",
     "round list": "列出所有轮次与状态，不含题面。",
     "review list": "返回当前待复核判读，用其 id 追加复核。",
-    "history": "按尝试顺序查看判读及历次更正；--round、--attempt 限定。",
+    "history": "按尝试顺序查看判读及历次更正，含内部 revision_reason；--round、--attempt 限定。",
 }
 HELP["claim import"] += (
     ' target 支持 course、动作 ID、唯一名称或 {"chapter":"章","topic":"主题"}。'
