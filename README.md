@@ -4,9 +4,11 @@
 
 为做题而生。
 
-[下载完整安装包](https://github.com/THhapp/exam-prep/releases/latest/download/exam-prep.zip) · [安装说明](INSTALL.md) · [查看评阅示例](docs/practice-preview.png) · [版本记录](https://github.com/THhapp/exam-prep/releases)
+[下载完整安装包](https://github.com/THhapp/exam-prep/releases/latest/download/exam-prep.zip) · [安装说明](INSTALL.md) · [查看评阅原图](assets/practice-preview.png) · [版本记录](https://github.com/THhapp/exam-prep/releases)
 
 exam-prep 是一个用于闭卷考试前集中练习的 [Agent Skill](skills/exam-prep/SKILL.md)，适合需要理解、推导和计算的课程。你提供课程材料，自主复习、作答，决定练习范围和节奏。Agent 负责核对要求、组织练习、评阅和安排复测。
+
+![逐问评阅示例：对照你的作答和标准答案，定位出错的步骤](assets/practice-preview.png)
 
 ## 一次备考怎么进行
 
