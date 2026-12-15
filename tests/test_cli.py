@@ -1,14 +1,20 @@
 """T10-T13, T15-T17 and A01-A04, A09-A13: CLI contracts, validation and artifacts."""
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
+import types
 from pathlib import Path
+from unittest import mock
 
 try:
     from .helpers import (
@@ -43,6 +49,70 @@ def parse_json_col(value):
         except Exception:
             return value
     return value
+
+
+def load_engine():
+    """Import the engine package in-process for deterministic hook-based tests."""
+    scripts = str(PREP_SCRIPT.parent)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import importlib
+    return importlib.import_module("_prep.store"), importlib.import_module("_prep.rounds")
+
+
+class _OneRowCursor:
+    def __init__(self, row):
+        self._row = row
+        self.rowcount = -1
+
+    def fetchone(self):
+        return self._row
+
+
+class _NoopCursor:
+    rowcount = -1
+
+    def fetchone(self):
+        return None
+
+
+class _StaleReadConn:
+    """Deterministic interleaving hook: skips the write lock, hands back the stale
+    row snapshot read before the hook, and lets another connection commit in between."""
+
+    _ROUNDS_SELECT = re.compile(r"^select\s+\*\s+from\s+rounds\s+where\s+id\s*=\s*\?\s*$", re.I)
+
+    def __init__(self, real, on_stale_read):
+        self._real = real
+        self._on_stale_read = on_stale_read
+        self._armed = True
+
+    def execute(self, sql, parameters=()):
+        stripped = sql.strip()
+        if stripped.upper() == "BEGIN IMMEDIATE":
+            return _NoopCursor()
+        if self._armed and self._ROUNDS_SELECT.match(stripped):
+            self._armed = False
+            stale = self._real.execute(sql, parameters).fetchone()
+            self._on_stale_read()
+            return _OneRowCursor(stale)
+        return self._real.execute(sql, parameters)
+
+    @property
+    def in_transaction(self):
+        return self._real.in_transaction
+
+    def commit(self):
+        return self._real.commit()
+
+    def rollback(self):
+        return self._real.rollback()
+
+    def close(self):
+        return self._real.close()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
 
 
 class CliTests(PrepTestCase):
@@ -1874,3 +1944,264 @@ class CliTests(PrepTestCase):
         self.assertNotIn("HIJACK", proc.stderr)
         data_b = json.loads(proc.stdout)
         self.assertEqual(data_b.get("phase"), "all")
+
+    # ------------------------------------------------------------------
+    # R11
+    # ------------------------------------------------------------------
+    def test_R11_concurrent_delete_and_update_state_guards(self):
+        """R11: stale state reads cannot delete a just-graded round or overwrite a just-published paper."""
+        store, rounds_mod = load_engine()
+
+        # (a) withdraw pauses after reading 待批改; another connection commits first grade.
+        c = self.new_course("r11_a")
+        a, b, cc = self.add_points(
+            [point_spec("R11 甲"), point_spec("R11 乙"), point_spec("R11 丙")], course=c)
+        payload = simple_paper("R11 并发卷", [
+            part("q1.1", [pt_ref(a, main=True), pt_ref(b, main=False)],
+                 prompt="R11_P1", answer="A1", rubric="R1"),
+            part("q1.2", [pt_ref(cc, main=True)], prompt="R11_P2", answer="A2", rubric="R2"),
+        ])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        grade_payload = {"parts": [
+            gpart("q1.1", [res(a, "全对"), res(b, "全对")],
+                  answer_text="R11_作1", analysis_md="R11_析1"),
+            gpart("q1.2", [res(cc, "全对")], answer_text="R11_作2", analysis_md="R11_析2"),
+        ]}
+        grade_file = self.tmp / "r11_grade.json"
+        grade_file.write_text(json.dumps(grade_payload, ensure_ascii=False), encoding="utf-8")
+        before_root = self.root_page(c).read_bytes()
+        real_a = sqlite3.connect(str(db_path(c)))
+        real_a.row_factory = sqlite3.Row
+        real_a.execute("PRAGMA foreign_keys = ON")
+        observed = {}
+
+        def b_grades():
+            args = types.SimpleNamespace(dir=str(c), id=str(rid), file=str(grade_file), stdin=False)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rounds_mod.cmd_round_grade(args)
+            observed["snapshot"] = self.snapshot(c)
+            observed["root"] = self.root_page(c).read_bytes()
+            observed["grades"] = self.db_grades(rid, course=c)
+
+        proxy = _StaleReadConn(real_a, b_grades)
+        paths = store.prep_paths(c)
+        original_open_db = rounds_mod.open_db
+        rounds_mod.open_db = lambda _dir: (proxy, paths)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(ValueError) as cm:
+                    rounds_mod.cmd_round_delete(types.SimpleNamespace(dir=str(c), id=str(rid)))
+            self.assertIn("状态已变化", str(cm.exception))
+            self.assertEqual(out.getvalue(), "", "failed delete must not print success JSON")
+        finally:
+            rounds_mod.open_db = original_open_db
+            real_a.close()
+            store.close_open_dbs()
+        self.assertEqual(len(observed.get("grades", [])), 3)
+        self.assertEqual(self.snapshot(c), observed["snapshot"], "failed delete must not alter DB")
+        self.assertEqual(self.root_page(c).read_bytes(), observed["root"],
+                         "failed delete must not refresh the root page")
+        self.assertNotEqual(self.root_page(c).read_bytes(), before_root)
+        row = self.db_round(rid, course=c)
+        self.assertEqual(row["state"], "已批改")
+        self.assertIsNotNone(row["graded_at"])
+        self.assertEqual(len(self.db_grades(rid, course=c)), 3)
+
+        # (b) update pauses after reading 草稿; another connection publishes before the stale update writes.
+        c2 = self.new_course("r11_b")
+        [pid] = self.add_points([point_spec("R11 改稿考点")], course=c2)
+        old_paper = simple_paper("R11 旧草稿", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="R11_OLD_PROMPT",
+                 answer="OLD_A", rubric="OLD_R"),
+        ])
+        d = self.draft(old_paper, course=c2)
+        rid2 = norm_id(d["round_id"])
+        new_paper = simple_paper("R11 旧改稿标题", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="R11_STALE_UPDATE_PROMPT",
+                 answer="NEW_A", rubric="NEW_R"),
+        ])
+        upd_file = self.tmp / "r11_update.json"
+        upd_file.write_text(json.dumps(new_paper, ensure_ascii=False), encoding="utf-8")
+        old_json = self.db_round(rid2, course=c2)["paper_json"]
+        real_b = sqlite3.connect(str(db_path(c2)))
+        real_b.row_factory = sqlite3.Row
+        real_b.execute("PRAGMA foreign_keys = ON")
+        observed_b = {}
+
+        def b_publishes():
+            with contextlib.redirect_stdout(io.StringIO()):
+                rounds_mod.cmd_round_publish(types.SimpleNamespace(dir=str(c2), id=str(rid2)))
+            observed_b["snapshot"] = self.snapshot(c2)
+            observed_b["root"] = self.root_page(c2).read_bytes()
+
+        proxy_b = _StaleReadConn(real_b, b_publishes)
+        paths_b = store.prep_paths(c2)
+        real_db_session = rounds_mod.db_session
+
+        @contextlib.contextmanager
+        def fake_session(_dir):
+            yield proxy_b, paths_b
+
+        rounds_mod.db_session = fake_session
+        try:
+            out_b = io.StringIO()
+            with contextlib.redirect_stdout(out_b):
+                with self.assertRaises(ValueError) as cm_b:
+                    rounds_mod.cmd_round_update(types.SimpleNamespace(
+                        dir=str(c2), id=str(rid2), file=str(upd_file), stdin=False))
+            self.assertIn("状态已变化", str(cm_b.exception))
+            self.assertEqual(out_b.getvalue(), "", "failed update must not print success JSON")
+        finally:
+            rounds_mod.db_session = real_db_session
+            real_b.close()
+            store.close_open_dbs()
+        row2 = self.db_round(rid2, course=c2)
+        self.assertEqual(row2["state"], "待批改")
+        self.assertEqual(row2["paper_json"], old_json,
+                         "stale update must not overwrite the published paper")
+        root_text = self.root_page(c2).read_text(encoding="utf-8")
+        self.assertIn("R11_OLD_PROMPT", root_text)
+        self.assertNotIn("R11_STALE_UPDATE_PROMPT", root_text)
+        self.assertEqual(self.snapshot(c2), observed_b["snapshot"])
+        self.assertEqual(self.root_page(c2).read_bytes(), observed_b["root"])
+
+    # ------------------------------------------------------------------
+    # R12
+    # ------------------------------------------------------------------
+    def test_R12_store_asset_atomic_write_and_repair(self):
+        """R12: truncated same-hash asset repaired atomically; failed draft keeps it; write OSError leaves no partial/temp."""
+        store, _ = load_engine()
+        c = self.new_course("r12")
+        [pid] = self.add_points([point_spec("R12 资产考点")], course=c)
+        paths = store.prep_paths(c)
+        assets = paths["assets"]
+        data = unique_png_bytes(1212)
+        src = write_bytes(self.tmp / "r12_src" / "q.png", data)
+        fname = sha256_bytes(data)[:16] + ".png"
+        dest = assets / fname
+
+        # Existing same-hash file with truncated content gets repaired atomically.
+        write_bytes(dest, data[:3])
+        created = []
+        replace_calls = []
+        real_replace = os.replace
+
+        def spy_replace(src_path, dst_path):
+            replace_calls.append((Path(src_path), Path(dst_path)))
+            return real_replace(src_path, dst_path)
+
+        with mock.patch.object(store.os, "replace", side_effect=spy_replace):
+            name = store.store_asset(paths, str(src), "题图", created)
+        self.assertEqual(name, fname)
+        self.assertEqual(created, [], "repairing an existing file must not mark it for rollback deletion")
+        self.assertEqual(dest.read_bytes(), data)
+        self.assertEqual(len(replace_calls), 1)
+        tmp_src, tmp_dst = replace_calls[0]
+        self.assertEqual(tmp_dst, dest)
+        self.assertEqual(tmp_src.parent, assets)
+        self.assertTrue(tmp_src.name.startswith(".asset-tmp-"))
+        self.assertEqual(list(assets.glob(".asset-tmp-*")), [])
+
+        # Truncate the existing asset again; a failing draft repairs it, and rollback must not delete it.
+        write_bytes(dest, data[:1])
+        r = self.expect_fail("round", "draft", obj=simple_paper("R12 缺主测草稿", [
+            part("q1.1", [pt_ref(pid, main=False)], prompt="无主测", answer="A", rubric="R"),
+        ], images=[str(src)]), course=c)
+        self.assert_mentions(r.combined, "主测", "is_main")
+        self.assertEqual(self.db_rounds(course=c), [])
+        self.assertTrue(dest.is_file(), "repaired pre-existing asset must survive draft validation rollback")
+        self.assertEqual(dest.read_bytes(), data)
+        self.assertEqual(list(assets.glob(".asset-tmp-*")), [])
+
+        # OSError mid-write: no truncated target and no leftover temp file.
+        data2 = unique_png_bytes(1213)
+        src2 = write_bytes(self.tmp / "r12_src" / "q2.png", data2)
+        dest2 = assets / (sha256_bytes(data2)[:16] + ".png")
+        real_ntf = tempfile.NamedTemporaryFile
+
+        class _FailingTemp:
+            def __init__(self, inner):
+                self._inner = inner
+                self.name = inner.name
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self._inner.close()
+                return False
+
+            def write(self, payload):
+                self._inner.write(payload[:1])
+                self._inner.flush()
+                raise OSError("R12 simulated mid-write failure")
+
+        def fake_ntf(*args, **kwargs):
+            return _FailingTemp(real_ntf(*args, **kwargs))
+
+        created2 = []
+        with mock.patch.object(store.tempfile, "NamedTemporaryFile", new=fake_ntf):
+            with self.assertRaises(OSError):
+                store.store_asset(paths, str(src2), "答卷", created2)
+        self.assertEqual(created2, [])
+        self.assertFalse(dest2.exists(), "failed atomic write must not leave a partial target")
+        self.assertEqual(list(assets.glob(".asset-tmp-*")), [],
+                         "failed atomic write must clean its temp file")
+
+    # ------------------------------------------------------------------
+    # R15
+    # ------------------------------------------------------------------
+    def test_R15_page_failure_hints_exact_command(self):
+        """R15: page-write failure hints give exactly one recovery command (id for grade, no id for publish/delete)."""
+        # Grade history-page write failure.
+        c1 = self.new_course("r15_grade")
+        [pid] = self.add_points([point_spec("R15 批改考点")], course=c1)
+        rid, _, _ = self.draft_and_publish(simple_paper("R15 批改轮", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="R15", answer="A", rubric="R"),
+        ]), course=c1)
+        self.view_page(rid, c1).mkdir()
+        r = self.run_cli("round", "grade", str(rid), obj={"parts": [
+            gpart("q1.1", [res(pid, "全对")], answer_text="作", analysis_md="析"),
+        ]}, course=c1)
+        self.assertNotEqual(r.returncode, 0, fmt_cli(r))
+        self.assertIn(f"prep round show {rid} --html", r.stderr)
+        self.assertNotIn("或 `prep round show --html`", r.stderr)
+        self.assertIn("不要重复批改", r.stderr)
+        self.assertEqual(self.db_round(rid, course=c1)["state"], "已批改")
+
+        # Publish root-page write failure.
+        c2 = self.new_course("r15_publish")
+        [pid2] = self.add_points([point_spec("R15 发布考点")], course=c2)
+        d2 = self.draft(simple_paper("R15 发布轮", [
+            part("q1.1", [pt_ref(pid2, main=True)], prompt="R15P", answer="A", rubric="R"),
+        ]), course=c2)
+        rid2 = norm_id(d2["round_id"])
+        root2 = self.root_page(c2)
+        if root2.exists():
+            root2.unlink()
+        root2.mkdir()
+        r = self.run_cli("round", "publish", str(rid2), course=c2)
+        self.assertNotEqual(r.returncode, 0, fmt_cli(r))
+        self.assertIn("prep round show --html", r.stderr)
+        self.assertNotRegex(r.stderr, r"round show\s+\d+\s+--html")
+        self.assertNotIn("不要重复批改", r.stderr)
+        self.assertIn("不要重复提交", r.stderr)
+        self.assertEqual(self.db_round(rid2, course=c2)["state"], "待批改")
+
+        # Delete root-page write failure.
+        c3 = self.new_course("r15_delete")
+        [pid3] = self.add_points([point_spec("R15 删卷考点")], course=c3)
+        rid3, _, _ = self.draft_and_publish(simple_paper("R15 删卷轮", [
+            part("q1.1", [pt_ref(pid3, main=True)], prompt="R15D", answer="A", rubric="R"),
+        ]), course=c3)
+        root3 = self.root_page(c3)
+        root3.unlink()
+        root3.mkdir()
+        r = self.run_cli("round", "delete", str(rid3), course=c3)
+        self.assertNotEqual(r.returncode, 0, fmt_cli(r))
+        self.assertIn("prep round show --html", r.stderr)
+        self.assertNotRegex(r.stderr, r"round show\s+\d+\s+--html")
+        self.assertNotIn("不要重复批改", r.stderr)
+        self.assertIn("不要重复提交", r.stderr)
+        self.assertEqual(self.db_rounds(course=c3), [])

@@ -25,6 +25,7 @@ from .store import (
     round_view,
     scan_math_warnings,
     store_asset,
+    write_tx,
 )
 
 
@@ -162,24 +163,30 @@ def cmd_round_update(args):
     if "title" not in payload and "questions" not in payload:
         raise ValueError("round update 至少提供 title 或 questions 之一")
     warnings, created = [], []
+    title_in = None
+    if "title" in payload:
+        title_in = as_text(payload["title"], "title", required=True)
+        scan_math_warnings(title_in, "title", warnings)
     with db_session(args.dir) as (conn, paths):
-        row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
-        if row is None:
-            raise ValueError(f"轮次 r{rid} 不存在")
-        if row["state"] != "草稿":
-            raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，仅草稿可修改")
-        title = row["title"]
-        paper = json.loads(row["paper_json"])
-        if "title" in payload:
-            title = as_text(payload["title"], "title", required=True)
-            scan_math_warnings(title, "title", warnings)
         try:
+            new_paper = None
             if "questions" in payload:
-                paper = normalize_questions(paths, payload["questions"], warnings, created)
-                validate_paper(conn, paper)
-            with conn:
-                conn.execute("UPDATE rounds SET title = ?, paper_json = ? WHERE id = ?",
-                             (title, json.dumps(paper, ensure_ascii=False), rid))
+                new_paper = normalize_questions(paths, payload["questions"], warnings, created)
+            with write_tx(conn):
+                row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
+                if row is None:
+                    raise ValueError(f"轮次 r{rid} 不存在")
+                if row["state"] != "草稿":
+                    raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，仅草稿可修改")
+                title = title_in if title_in is not None else row["title"]
+                paper = new_paper if new_paper is not None else json.loads(row["paper_json"])
+                if new_paper is not None:
+                    validate_paper(conn, paper)
+                cur = conn.execute(
+                    "UPDATE rounds SET title = ?, paper_json = ? WHERE id = ? AND state = '草稿'",
+                    (title, json.dumps(paper, ensure_ascii=False), rid))
+                if cur.rowcount != 1:
+                    raise ValueError(f"轮次 r{rid} 已不存在或状态已变化，无法改稿")
         except BaseException:
             _cleanup_assets(created)
             raise
@@ -187,39 +194,46 @@ def cmd_round_update(args):
     return 0
 
 
-def _page_failure(action, target, exc):
+def _page_failure(action, exc, round_id=None):
+    if round_id is not None:
+        return PageError(
+            f"{action}已提交，但页面写入失败（{exc}）。请排除写入障碍后执行 prep round show {round_id} --html 重建页面，"
+            "不要重复批改")
     return PageError(
-        f"{action} 已提交到数据库，但写入页面 {target} 失败：{exc}。请执行 `prep round show --html`（重建根页）"
-        f"或 `prep round show <id> --html`（重建指定轮历史页及必要根页）恢复页面；不要重复提交本命令。")
+        f"{action}已提交，但页面写入失败（{exc}）。请排除写入障碍后执行 prep round show --html 重建根页，"
+        "不要重复提交")
 
 
-def refresh_root(conn, paths, action):
+def refresh_root(conn, paths, action, round_id=None):
     try:
         page = render_root_html(conn, paths)
         write_page(paths["root_page"], page)
     except (OSError, ValueError) as exc:
-        raise _page_failure(action, paths["root_page"], exc)
+        raise _page_failure(action, exc, round_id)
 
 
 def cmd_round_publish(args):
     rid = parse_id(args.id, "轮次 ID")
     conn, paths = open_db(args.dir)
-    row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
-    if row is None:
-        raise ValueError(f"轮次 r{rid} 不存在")
-    if row["state"] != "草稿":
-        raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，仅草稿可发布")
-    paper = json.loads(row["paper_json"])
     warnings = []
-    with conn:
+    with write_tx(conn):
+        row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
+        if row is None:
+            raise ValueError(f"轮次 r{rid} 不存在")
+        if row["state"] != "草稿":
+            raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，仅草稿可发布")
+        paper = json.loads(row["paper_json"])
         other = conn.execute("SELECT id FROM rounds WHERE state = '待批改' AND id != ?", (rid,)).fetchone()
         if other is not None:
             raise ValueError(f"已存在待批改轮次 r{other['id']}，同时最多 1 份待批改（请先完成该轮批改或撤回）")
         validate_paper(conn, paper)
         seq = conn.execute("SELECT COALESCE(MAX(publish_seq), 0) + 1 FROM rounds").fetchone()[0]
         now = now_utc()
-        conn.execute("UPDATE rounds SET state = '待批改', publish_seq = ?, published_at = ? WHERE id = ?",
-                     (seq, now, rid))
+        cur = conn.execute(
+            "UPDATE rounds SET state = '待批改', publish_seq = ?, published_at = ? WHERE id = ? AND state = '草稿'",
+            (seq, now, rid))
+        if cur.rowcount != 1:
+            raise ValueError(f"轮次 r{rid} 已不存在或状态已变化，请重新查看")
     scan_paper_warnings(paper, warnings)
     refresh_root(conn, paths, f"round publish r{rid}")
     print(json.dumps({"round_id": rid, "state": "待批改", "publish_seq": seq, "published_at": now,
@@ -258,13 +272,15 @@ def cmd_round_list(args):
 def cmd_round_delete(args):
     rid = parse_id(args.id, "轮次 ID")
     conn, paths = open_db(args.dir)
-    row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
-    if row is None:
-        raise ValueError(f"轮次 r{rid} 不存在")
-    if row["state"] == "已批改":
-        raise ValueError(f"轮次 r{rid} 已批改，禁止删除（已批改历史须永久保留）")
-    with conn:
-        conn.execute("DELETE FROM rounds WHERE id = ?", (rid,))
+    with write_tx(conn):
+        row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
+        if row is None:
+            raise ValueError(f"轮次 r{rid} 不存在")
+        if row["state"] == "已批改":
+            raise ValueError(f"轮次 r{rid} 已批改，禁止删除（已批改历史须永久保留）")
+        cur = conn.execute("DELETE FROM rounds WHERE id = ? AND state IN ('草稿', '待批改')", (rid,))
+        if cur.rowcount != 1:
+            raise ValueError(f"轮次 r{rid} 已不存在或状态已变化，请重新查看")
     refresh_root(conn, paths, f"round delete r{rid}")
     nxt = pick_root_round(conn)
     print(json.dumps({"deleted": rid, "root_round_id": nxt["id"] if nxt is not None else None}, ensure_ascii=False))
@@ -375,6 +391,10 @@ def _change_is_main(want, current, pid, where):
 
 def submit_grade(conn, paths, row, paper, parts_in, warnings, created):
     rid = row["id"]
+    if row["state"] == "草稿":
+        raise ValueError(f"轮次 r{rid} 为草稿，拒绝批改；请先执行 round publish")
+    if row["state"] not in ("待批改", "已批改"):
+        raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，无法批改")
     is_first = row["state"] == "待批改"
     parts = paper_part_map(paper)
     rows_by_part = {} if is_first else load_round_rows(conn, rid)
@@ -515,26 +535,30 @@ def submit_grade(conn, paths, row, paper, parts_in, warnings, created):
             raise ValueError(f"首次批改漏评：小问 {', '.join(missing_parts)}（预期键：{', '.join(exp)}）")
     validate_round_state(paper, rows_by_part)
     now = now_utc()
-    with conn:
-        if is_first:
-            for pkey, rows in rows_by_part.items():
-                for r in rows:
-                    conn.execute(
-                        "INSERT INTO grades(round_id, part_key, point_id, is_main, is_objective, answer_text, "
-                        "answer_refs_json, result, causes_json, analysis_md) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (rid, pkey, r["point_id"], r["is_main"], r["is_objective"], r["answer_text"],
-                         json.dumps(r["answer_refs"], ensure_ascii=False), r["result"],
-                         json.dumps(r["causes"], ensure_ascii=False), r["analysis_md"]))
-            conn.execute("UPDATE rounds SET state = '已批改', graded_at = ? WHERE id = ? AND state = '待批改'", (now, rid))
-        else:
-            for pkey, rows in rows_by_part.items():
-                for r in rows:
-                    conn.execute(
-                        "UPDATE grades SET is_main=?, answer_text=?, answer_refs_json=?, result=?, causes_json=?, "
-                        "analysis_md=? WHERE round_id=? AND part_key=? AND point_id=?",
-                        (r["is_main"], r["answer_text"], json.dumps(r["answer_refs"], ensure_ascii=False), r["result"],
-                         json.dumps(r["causes"], ensure_ascii=False), r["analysis_md"], rid, pkey, r["point_id"]))
-        conn.execute("UPDATE rounds SET paper_json = ? WHERE id = ?", (json.dumps(paper, ensure_ascii=False), rid))
+    if is_first:
+        for pkey, rows in rows_by_part.items():
+            for r in rows:
+                conn.execute(
+                    "INSERT INTO grades(round_id, part_key, point_id, is_main, is_objective, answer_text, "
+                    "answer_refs_json, result, causes_json, analysis_md) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (rid, pkey, r["point_id"], r["is_main"], r["is_objective"], r["answer_text"],
+                     json.dumps(r["answer_refs"], ensure_ascii=False), r["result"],
+                     json.dumps(r["causes"], ensure_ascii=False), r["analysis_md"]))
+        cur = conn.execute("UPDATE rounds SET state = '已批改', graded_at = ? WHERE id = ? AND state = '待批改'",
+                           (now, rid))
+        if cur.rowcount != 1:
+            raise ValueError(f"轮次 r{rid} 已不存在或状态已变化，无法批改，请重新查看")
+    else:
+        if row["state"] != "已批改":
+            raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，仅已批改轮可改判")
+        for pkey, rows in rows_by_part.items():
+            for r in rows:
+                conn.execute(
+                    "UPDATE grades SET is_main=?, answer_text=?, answer_refs_json=?, result=?, causes_json=?, "
+                    "analysis_md=? WHERE round_id=? AND part_key=? AND point_id=?",
+                    (r["is_main"], r["answer_text"], json.dumps(r["answer_refs"], ensure_ascii=False), r["result"],
+                     json.dumps(r["causes"], ensure_ascii=False), r["analysis_md"], rid, pkey, r["point_id"]))
+    conn.execute("UPDATE rounds SET paper_json = ? WHERE id = ?", (json.dumps(paper, ensure_ascii=False), rid))
     return len(rows_by_part) if is_first else touched
 
 
@@ -547,14 +571,15 @@ def cmd_round_grade(args):
         raise ValueError("round grade 输入 parts 必须为非空数组")
     warnings, created = [], []
     with db_session(args.dir) as (conn, paths):
-        row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
-        if row is None:
-            raise ValueError(f"轮次 r{rid} 不存在")
-        if row["state"] == "草稿":
-            raise ValueError(f"轮次 r{rid} 为草稿，拒绝批改；请先执行 round publish")
-        paper = json.loads(row["paper_json"])
         try:
-            graded_parts = submit_grade(conn, paths, row, paper, parts_in, warnings, created)
+            with write_tx(conn):
+                row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
+                if row is None:
+                    raise ValueError(f"轮次 r{rid} 不存在")
+                if row["state"] == "草稿":
+                    raise ValueError(f"轮次 r{rid} 为草稿，拒绝批改；请先执行 round publish")
+                paper = json.loads(row["paper_json"])
+                graded_parts = submit_grade(conn, paths, row, paper, parts_in, warnings, created)
         except BaseException:
             _cleanup_assets(created)
             raise
@@ -562,11 +587,11 @@ def cmd_round_grade(args):
         try:
             write_page(paths["views"] / f"r{rid}.html", render_round_html(conn, paths, rid))
         except (OSError, ValueError) as exc:
-            raise _page_failure(action, paths["views"] / f"r{rid}.html", exc)
+            raise _page_failure(action, exc, rid)
         root_updated = False
         root = pick_root_round(conn)
         if root is not None and root["id"] == rid:
-            refresh_root(conn, paths, action)
+            refresh_root(conn, paths, action, round_id=rid)
             root_updated = True
     print(json.dumps({"round_id": rid, "state": "已批改", "graded_parts": graded_parts,
                       "view_page": f"_agent/prep/views/r{rid}.html", "root_updated": root_updated,

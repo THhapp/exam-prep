@@ -2,9 +2,11 @@
 import contextlib
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
+import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -264,6 +266,20 @@ def db_session(course):
         conn.close()
 
 
+@contextlib.contextmanager
+def write_tx(conn):
+    """极简写事务：BEGIN IMMEDIATE 获取写锁，正常退出提交，任意 BaseException 回滚并重抛。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
 def close_open_dbs():
     while _OPEN_DBS:
         conn = _OPEN_DBS.pop()
@@ -340,12 +356,29 @@ def store_asset(paths, raw, where="图片", created=None):
         _check_image_suffix(p, where)
         data = p.read_bytes()
         fname = hashlib.sha256(data).hexdigest()[:16] + p.suffix.lower()
-        dest = paths["assets"] / fname
-        if not dest.exists():
-            paths["assets"].mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-            if created is not None:
-                created.append(dest)
+        assets_dir = paths["assets"]
+        dest = assets_dir / fname
+        if dest.exists():
+            try:
+                if dest.read_bytes() == data:
+                    return fname
+            except OSError:
+                pass
+        existed = dest.exists()
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=str(assets_dir), prefix=".asset-tmp-", delete=False) as tf:
+                tmp = Path(tf.name)
+                tf.write(data)
+            os.replace(str(tmp), str(dest))
+            tmp = None
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+        if not existed and created is not None:
+            created.append(dest)
         return fname
     if Path(raw).name == raw and (paths["assets"] / raw).is_file():
         _check_image_suffix(Path(raw), where)

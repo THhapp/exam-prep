@@ -35,16 +35,16 @@ GUIDE_GRADE = {
         {"part": "q1.2", "answer_text": "合力恒定故 a = 5 m/s² 恒定。由 L = 1/2 a t² 得 t = √(8/5) ≈ 1.26 s；v = at = 5 × 1.26 = 6.30 m/s。",
          "results": [{"point_id": 1, "result": "全对", "causes": []},
                      {"point_id": 2, "result": "粗心", "causes": ["计算"]}],
-         "analysis_md": "依据合力恒定判断匀加速与运动学列式均正确，但计算速度时直接代入已舍入的 t = 1.26 s 得到 6.30 m/s，偏离精确值 6.32 m/s。\n\n多步计算保留中间精确值或至少多留一位有效数字，仅在最终结论处统一舍入。"},
+         "analysis_md": "依据合力恒定判断匀加速与运动学列式均正确，但计算速度时直接代入已舍入的 t = 1.26 s 得到 6.30 m/s，直接用未舍入时间计算，速度保留两位小数为 6.32 m/s。\n\n多步计算保留中间精确值或至少多留一位有效数字，仅在最终结论处统一舍入。"},
     ],
 }
 GUIDE_REGRADE = {
     "parts": [{
         "part": "q1.2",
-        "correction": {"rubric": "依据合力恒定说明加速度恒定；公式与代入过程正确；按精确值算得 6.32 m/s 或按已舍入 t = 1.26 s 算得 6.30 m/s 均给全对。",
-                       "erratum": "原采分点未放行两步间合理舍入，现补充中间舍入等价口径，原题干与精确标答不变。"},
+        "correction": {"rubric": "依据合力恒定说明加速度恒定，列式与代入正确，时间为 1.26 s。按本题补充评分说明，使用未舍入时间得 6.32 m/s，或明确沿用上一步两位小数时间得 6.30 m/s，均给分。",
+                       "erratum": "复核本例课程的补充评分说明后，确认允许沿用上一步已按要求舍入的时间。原采分点遗漏此项，标答不变。"},
         "results": [{"point_id": 2, "result": "全对", "causes": []}],
-        "analysis_md": "复核采分口径后，题面仅要求结果保留两位小数、未强制保留中间精确值，代入 t = 1.26 s 算得 6.30 m/s 属合理近似，点 2 改判全对，点 1 保持全对。\n\n后续遇闭卷多步计算时仍建议保留中间根式或多位小数，避免与其他严格口径冲突。",
+        "analysis_md": "你正确判断了合力恒定，也写清了沿用 1.26 s 计算速度的过程，按补充评分说明可得全分。",
     }],
 }
 GUIDE_COURSE_SET = {
@@ -114,12 +114,12 @@ GUIDE_FIELDS = {
     "grade": {
         "round grade 首次": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
                               "causes", "correction", "point_id", "is_main", "is_objective"],
-                             ["parts[].part 全量覆盖全部小问与考点", "result（单考点）或 results[]（多考点）", "analysis_md（每问非空）", "correction.erratum"],
-                             "causes 默认 []；answer_text 默认空串，analysis_md 必填非空；answer_refs 为字符串或数组；is_main 省略继承卷面（默认 true），显式仅允许主降辅 true→false；is_objective 只读继承卷面（默认 false）；correction 可选 answer/rubric，erratum 必填"),
+                             ["parts[].part 全量覆盖全部小问与考点", "result（单考点）或 results[]（多考点）", "analysis_md（每问非空）", "仅传 correction 时，correction.erratum 必填非空"],
+                             "causes 默认 []；answer_text 默认空串，analysis_md 必填非空；answer_refs 为字符串或数组；is_main 省略继承卷面（默认 true），显式仅允许主降辅 true→false；is_objective 只读继承卷面（默认 false）；correction 可省略，提供时可改 answer 或 rubric，并须给非空 erratum"),
         "round grade 改判": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
                               "causes", "correction", "point_id", "is_main", "is_objective"],
-                             ["parts[].part（仅既有键，禁补插）", "改 result 时显式提供新 causes；correction.erratum"],
-                             "仅更新显式字段；is_main 仅允许单向主降辅 true→false，禁止辅升主；is_objective 只读继承冻结卷面；correction 必填 erratum"),
+                             ["parts[].part（仅既有键，禁补插）", "改 result 时显式提供新 causes", "仅传 correction 时，correction.erratum 必填非空"],
+                             "仅更新显式字段；is_main 仅允许单向主降辅 true→false，禁止辅升主；is_objective 只读继承冻结卷面；correction 可省略，提供时可改 answer 或 rubric，并须给非空 erratum"),
     },
 }
 GUIDE_EXAMPLES = {
