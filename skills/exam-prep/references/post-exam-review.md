@@ -7,7 +7,7 @@
 - `prep status --json`：考内覆盖、未达标队列、`passed_with_slip`、`open_clues` 与活跃轮次。
 - `prep course show`：`exam_notes`（考试形式、题型、考场规定）与 `preferences`。
 - 需要逐轮证据时：`prep round list --json` 列出全部轮次，再对已批轮执行 `prep round show <id> --for-grade` 读取既有原答、判定、错因与解析。
-- 需要错题汇总时：`prep export mistakes --all`（或用 `--html` 生成 `_agent/prep/views/mistakes.html`）。
+- 需要错题汇总时：文本用 `prep export mistakes --all`；全历史错题本 HTML 用 `prep export mistakes --all --html`（写入 `_agent/prep/views/mistakes.html`）。
 
 ## 2. 做什么判断
 
@@ -19,15 +19,17 @@
 
 区分确凿回忆、推测与未知项；缺少题干或评分依据时如实标未知，只谈可核实的覆盖与错因。
 
-## 3. 产出什么结果
+## 3. 何时停止写入
+
+复盘默认只读对话、不修改库内历史记录；仅在学习者明确点名时写其指定文件，或用 `prep clue add` 记录下一阶段薄弱线索。
+
+## 4. 产出什么结果
 
 在对话中交付一份简明复盘，按三段组织（按需裁剪，不凑篇幅）：
 
 1. 真考题型与覆盖盲区对照；
 2. 实际高频丢分错因与典型例子；
 3. 对下一门课或下一阶段的 2–3 条可复用改进，写清具体做法与执行时机。
-
-学习者明确要求留存时，再写入其指定文件，或用 `prep clue add` 把可复用的薄弱点记为下一阶段线索；默认在对话中交付精简结论即可。
 
 **完成标志**：三段复盘已交付，且每个判断都能对应到 `prep status --json`、`prep round show <id> --for-grade` 或学习者回忆中的具体依据。
 

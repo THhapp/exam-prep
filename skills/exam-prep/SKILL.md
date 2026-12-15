@@ -1,16 +1,17 @@
 ---
 name: exam-prep
 description: >-
-  面向闭卷理解、计算与工科主干课的集中备考与刷题验收系统：盘点课程材料、
-  建考点与范围、出题验算、批改答卷、错题滚动复测与考后复盘。Use when
-  preparing for a closed-book exam, authoring practice rounds, grading answers,
-  or tracking weak points. Do not use for standalone coding projects, paper
-  writing/translation, or casual single-question concept Q&A.
+  面向闭卷理解、推导与计算类课程的期末/考前自测与刷题验收系统：盘点课程材料、
+  建考点与范围、出题验算、批改闭卷作答、错题滚动复测、争议改判与考后复盘。Use when
+  a learner is preparing for a closed-book exam (期末复习、刷题、模拟卷、错题复测),
+  authoring practice rounds, grading their practice answers, or tracking weak points.
+  Do not use for teacher exam authoring, standalone coding projects, generic homework
+  grading, paper writing/translation, or casual single-question concept Q&A.
 ---
 
 # 考前练习 · exam-prep
 
-面向闭卷理解、计算与工科主干课考试拿分。把考试要求转成可独立验证的考点，通过一轮轮闭卷作答、逐问评阅与错题滚动复测，回答考什么、练过什么、哪些已达标、下一步练什么。一门课（或一个独立考试科目）对应一个独立课程目录与独立数据库。
+面向闭卷理解、推导与计算类课程考试拿分。把考试要求转成可独立验证的考点，通过一轮轮闭卷作答、逐问评阅与错题滚动复测，回答考什么、练过什么、哪些已达标、下一步练什么。一门课（或一个独立考试科目）对应一个独立课程目录与独立数据库。
 
 下文以 `prep` 简写 `python "<SKILL_DIR>/scripts/prep.py" --dir "<COURSE_DIR>"`（`--dir` 省略时默认当前目录）。JSON 输入用 `--file <path>` 或 `--stdin` 二选一；字段白名单与可串行样例直接跑 `prep guide <init|practice|grade>` 获取。
 
@@ -21,7 +22,7 @@ description: >-
 ## 数据与文件边界
 
 - 账本、状态计算与页面渲染一律经 `prep.py`；做长尾统计时可只读查询 `prep.db`，严禁绕过 `prep.py` 直接写库。
-- `raw/` 严格只读；`<COURSE_DIR>` 根目录只保留由 `prep.py` 维护的唯一 `练习.html`，其他文件写到学习者点名的路径或约定目录。临时验算脚本一律落 `%TEMP%/exam-prep/<course>/`。
+- `raw/` 严格只读；`<COURSE_DIR>` 根目录只保留由 `prep.py` 维护的唯一 `练习.html`，其他文件写到学习者点名的路径或约定目录。临时验算脚本一律落 `<系统临时目录>/exam-prep/<course>/`（Windows 为 `%TEMP%`）。
 - 与学习者沟通统一用直白汉语：考点、第 N 轮、错因；状态说成「未测 / 待复测 / 初步过 / 已过」对应「还没测 / 需再练 / 接近达标 / 已达标」。内部程序术语留在内部。
 
 ## 证据与偏好
@@ -35,8 +36,8 @@ description: >-
 每次接手先执行 `prep status`，按返回值分流：
 
 - 返回未初始化（`--json` 中 `initialized: false`）→ 进入阶段 1 建库。
-- 存在 `待批改` 轮次 → 先按学习者意图恢复讲解或收卷批改。
-- 文本摘要被截断或用户限定了筛选范围 → 补读 `prep status --json` 或 `prep course show`。
+- 存在 `待批改` 轮次 → 用 `prep round show <id> --for-grade` 取回冻结卷面，按学习者意图重述题面或收卷批改。
+- 文本摘要被截断或用户限定了筛选范围 → 补读 `prep status --json`（限定章节时加 `--chapter <c>`）或 `prep course show`。
 
 ## 阶段路由
 
@@ -57,9 +58,9 @@ description: >-
 | `init` | `prep init --name <课程名> [--exam-date YYYY-MM-DD]`：初始化课程库 |
 | `course` | `prep course show [--json]`、`prep course set`（输入走 `--file <p>` 或 `--stdin`）：考情、计划、偏好 |
 | `point` | `prep point` 下辖 `import` / `list` / `update` / `split` / `delete`：考点目录与调整 |
-| `clue` | `prep clue` 下辖 `add` / `list` / `resolve`：可闭环线索 |
-| `round` | `prep round` 下辖 `draft` / `update` / `publish` / `grade` / `show` / `list` / `delete`：练习轮次 |
+| `clue` | `prep clue` 下辖 `add` / `list` / `resolve`：可追踪线索 |
+| `round` | `prep round` 下辖 `draft` / `update` / `publish` / `grade` / `show` / `list` / `delete`（仅撤草稿/待批改）：练习轮次 |
 | `status` | `prep status [--chapter <c>] [--json]`：进度、队列、线索、活跃轮 |
 | `export` | `prep export` 下辖 `points` / `plan` / `feedback` / `mistakes`：导出材料 |
 
-参数细节与载荷结构一律走 `prep guide <phase>`。每阶段收尾核对命令回执与页面更新；页面写入失败时先用 `prep round show --html` 恢复根页（或带 `<id>` 重建单轮页面）再继续。
+参数细节与载荷结构一律走 `prep guide <phase>`。每阶段收尾核对命令回执与页面更新；页面写入失败时先用 `prep round show --html` 恢复根页：已批改轮用 `prep round show <id> --html` 重建 `_agent/prep/views/r<id>.html`（匹配根轮时同步根页），待批改轮带 `<id> --html` 同样重建根页，之后再继续。
