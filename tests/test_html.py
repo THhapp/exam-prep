@@ -277,14 +277,18 @@ class HtmlTests(PrepTestCase):
         self.assertIn("ANSWER_INTRO_1", s1.visible_text())
         self.assertIn("ANSWER_TAIL_1", s1.visible_text())
 
-        # q1.2: no-blank-line 800-char answer folds into details summary 查看完整标答.
+        # q1.2: v0.4 removed default answer folding; long no-blank answer is shown in full, zero <details> in #sheet.
         s2 = find_part_section(dom, "q1.2")
-        details2 = s2.find_all(tag="details")
-        self.assertTrue(details2, "long no-blank answer must be folded into <details>")
-        folded = [d for d in details2 if d.find(tag="summary") is not None
-                  and d.find(tag="summary").text().strip() == "查看完整标答"]
-        self.assertEqual(len(folded), 1, "expected <details><summary>查看完整标答</summary>")
-        self.assertIn(long_answer, folded[0].text())
+        self.assertEqual(s2.find_all(tag="details"), [],
+                         "v0.4: long no-blank answer must not be folded into <details>")
+        sheet = find_by_id(dom, "sheet")
+        self.assertIsNotNone(sheet, "missing #sheet")
+        self.assertEqual(sheet.find_all(tag="details"), [],
+                         "v0.4: #sheet must contain zero <details> answer folds")
+        self.assertIn(long_answer, s2.visible_text(),
+                      "long no-blank answer must be displayed in full")
+        self.assertNotIn("查看完整标答", raw, "removed 查看完整标答 fold control must not exist")
+        self.assertNotIn("完整推导", raw, "removed 完整推导 fold control must not exist")
 
         # q1.3: fenced code with blank line + very long line stays a single <pre><code>.
         s3 = find_part_section(dom, "q1.3")
@@ -468,16 +472,41 @@ class HtmlTests(PrepTestCase):
         # q1.1 has r:有错; q1.2/q2.1 don't -> filtering r:有错 hides whole q1.2 section and q2 article.
         self.assertIn("r:有错", tokens)
 
-        # #filter-select option contract.
-        fsel = find_by_id(dom, "filter-select")
-        self.assertIsNotNone(fsel, "missing #filter-select")
-        values = [o.attrs.get("value", "") for o in fsel.find_all(tag="option")]
-        expected_values = {
-            "", "r:有错", "r:粗心", "r:非独立", "r:全对", "r:未做", "r:废题",
-            "c:记忆", "c:原理", "c:方法", "c:审题", "c:计算", "c:漏写",
-        }
-        self.assertEqual(set(values), expected_values,
-                         f"filter option values mismatch: {values!r}")
+        # #filter-bar chip contract (v0.4 replaced native <select id="filter-select">).
+        bar = find_by_id(dom, "filter-bar")
+        self.assertIsNotNone(bar, "missing #filter-bar")
+        self.assertIsNone(find_by_id(dom, "filter-select"), "removed #filter-select must not exist")
+        self.assertEqual(dom.find_all(tag="select"), [],
+                         "v0.4 filter bar must not use native <select>")
+        sections = [n for n in dom.descendants()
+                    if n.tag == "section" and n.has_class("part")]
+        token_counts = {}
+        for sec in sections:
+            for tok in set((sec.attrs.get("data-filters") or "").split()):
+                token_counts[tok] = token_counts.get(tok, 0) + 1
+        chips = bar.find_all(cls="f-chip")
+        by_filter = {}
+        for chip in chips:
+            self.assertIn("data-filter", chip.attrs, f"chip missing data-filter: {chip.text()!r}")
+            cnt_node = chip.find(cls="f-cnt")
+            self.assertIsNotNone(cnt_node, f"chip missing .f-cnt: {chip.text()!r}")
+            by_filter[chip.attrs["data-filter"]] = int(cnt_node.text().strip())
+        self.assertEqual(by_filter.get(""), len(sections),
+                         f"全部 chip count must equal section.part count: {by_filter!r}")
+        self.assertEqual(by_filter[""], 3)
+        all_chip = next(c for c in chips if c.attrs.get("data-filter") == "")
+        self.assertIn("全部", all_chip.text())
+        self.assertTrue(all_chip.has_class("is-active"))
+        expected_positive = {tok: cnt for tok, cnt in token_counts.items() if cnt > 0}
+        self.assertEqual({k: v for k, v in by_filter.items() if k != ""}, expected_positive,
+                         f"chip counts must match matching section.part counts: {by_filter!r}")
+        self.assertEqual(expected_positive, {
+            "r:全对": 3, "r:粗心": 1, "r:有错": 1,
+            "c:计算": 1, "c:原理": 1, "c:方法": 1,
+        })
+        for absent in ("r:非独立", "r:未做", "r:废题",
+                       "c:记忆", "c:审题", "c:漏写"):
+            self.assertNotIn(absent, by_filter, f"count=0 chip {absent} must not render")
 
         # CSS: filtered hides whole section; skip hides whole article.
         css = css_text(dom)
@@ -499,8 +528,11 @@ class HtmlTests(PrepTestCase):
 
         # JS filter logic markers.
         scripts = all_scripts_text(dom)
-        for needle in ("filter-select", "filtered", "skip", "classList", "plain", "switcher"):
+        for needle in ("filter-bar", "filtered", "skip", "classList", "plain",
+                       "switcher", "f-chip", "dataset.filter", "applyFilter"):
             self.assertIn(needle, scripts, f"filter/switcher JS missing {needle!r}")
+        self.assertNotIn("filter-select", scripts,
+                         "v0.4 JS must no longer reference removed #filter-select")
         self.assertTrue("dataset.filters" in scripts or "data-filters" in scripts,
                         "filter JS must read data-filters")
         self.assertTrue("split" in scripts and ("includes" in scripts or "indexOf" in scripts),
@@ -696,7 +728,8 @@ class HtmlTests(PrepTestCase):
                 self.assertIn("T23 离线轮", raw)
                 self.assertIn("网络 测试 课程", raw)
                 self.assertIn("设问包含公式", raw)
-                self.assertIsNotNone(find_by_id(dom, "filter-select"))
+                self.assertIsNotNone(find_by_id(dom, "filter-bar"))
+                self.assertIsNone(find_by_id(dom, "filter-select"))
                 self.assertIsNotNone(find_by_id(dom, "switcher"))
                 self.assertIn("filtered", css)
 
@@ -870,7 +903,9 @@ class HtmlTests(PrepTestCase):
         article = dom.find(tag="article")
         self.assertIsNotNone(article)
         h2 = article.find(tag="h2")
-        self.assertIn("q1.2", h2.text(), "mistakes title must still name q1.2")
+        # v0.4 mistakes h2 names round + question title; original part number stays in body and nav.
+        self.assertIn("第 1 题", h2.text(), "mistakes title must name the question")
+        self.assertIn("R14 两问题", h2.text(), "mistakes title must keep the question title")
         section = find_by_id(dom, "p-m1-q1.2")
         self.assertIsNotNone(section, "mistakes section for q1.2 missing")
         num = section.find(tag="b")
@@ -949,7 +984,7 @@ class HtmlTests(PrepTestCase):
         c = self.new_course("r19")
         root = self.root_page(c)
 
-        def check_overview(path, label, expect_texts=()):
+        def check_overview(path, label, expect_texts=(), forbidden=()):
             raw = path.read_text(encoding="utf-8")
             dom = parse_html(raw)
             self.assertIsNotNone(find_by_id(dom, "overview-btn"),
@@ -961,6 +996,9 @@ class HtmlTests(PrepTestCase):
             ptext = panel.visible_text()
             for want in expect_texts:
                 self.assertIn(want, ptext, f"{label}: overview panel missing {want!r}")
+            for bad in forbidden:
+                self.assertNotIn(bad, ptext,
+                                 f"{label}: overview panel must not contain removed section {bad!r}")
             self.assertNotIn(crit_sentinel, ptext,
                              f"{label}: overview panel leaked criteria sentinel")
             for marker in ("@media print", "#print", "onbeforeprint", "onafterprint"):
@@ -980,7 +1018,15 @@ class HtmlTests(PrepTestCase):
             point_spec("R19 待复测考点", chapter="第1章 总览", criteria=f"{crit_sentinel} 验收标准"),
             point_spec("R19 已过考点", chapter="第1章 总览"),
         ], course=c)
-        self.course_set({"plan_md": "PLAN_R19 计划正文"}, course=c)
+        self.course_set({
+            "exam_notes": "PLAN_R19 考情正文",
+            "roadmap": [{
+                "chapter": "第1章 总览",
+                "title": "PLAN_R19 计划正文",
+                "point_ids": [p_bad, p_ok],
+                "focus": "PLAN_R19_FOCUS",
+            }],
+        }, course=c)
         clue_ids = self.clue_add([
             {"content": "CLUE_R19 待确认线索", "chapter": "第1章 总览", "source": "课堂"},
         ], course=c)
@@ -996,7 +1042,8 @@ class HtmlTests(PrepTestCase):
         # Root page in 待批改 paper state: no criteria/answer/rubric sentinel leak anywhere.
         raw_paper, dom_paper, panel_paper = check_overview(
             root, "root-待批改",
-            ("总进度", "分章进度", "复习计划", "待处理线索", "PLAN_R19", "CLUE_R19"),
+            ("总进度", "分章进度"),
+            ("复习计划", "待处理线索", "PLAN_R19", "CLUE_R19"),
         )
         paper_text = panel_paper.visible_text()
         for sentinel in (crit_sentinel, ans_sentinel, rub_sentinel):
@@ -1004,6 +1051,9 @@ class HtmlTests(PrepTestCase):
                              f"待批改 overview panel leaked sentinel {sentinel!r}")
             self.assertNotIn(sentinel, raw_paper,
                              f"待批改 paper root leaked sentinel {sentinel!r}")
+        for marker in ("PLAN_R19", "CLUE_R19"):
+            self.assertNotIn(marker, raw_paper,
+                             f"待批改 paper root leaked removed overview content {marker}")
 
         # 3) Grade -> root 已批改评阅 state, history page views/r1.html, and mistakes page.
         self.grade(rid, [
@@ -1012,16 +1062,16 @@ class HtmlTests(PrepTestCase):
             gpart("q1.2", [res(p_ok, "全对")],
                   answer_text="R19 作答二", analysis_md="R19 解析二"),
         ], course=c)
-        full_overview = ("总进度", "待优先回炉", "分章进度", "复习计划", "待处理线索",
-                         "PLAN_R19", "CLUE_R19", "待复测", "R19 待复测考点")
-        check_overview(root, "root-已批改评阅", full_overview)
-        check_overview(self.view_page(rid, c), "views/r1", full_overview)
+        full_overview = ("总进度", "待优先回炉", "分章进度", "待复测", "R19 待复测考点")
+        removed_overview = ("复习计划", "待处理线索", "PLAN_R19", "CLUE_R19")
+        check_overview(root, "root-已批改评阅", full_overview, removed_overview)
+        check_overview(self.view_page(rid, c), "views/r1", full_overview, removed_overview)
 
         mk = self.ok_json("export", "mistakes", "--html", course=c)
         self.assertEqual(mk.get("count"), 1, f"expected one mistake item: {mk!r}")
         mistakes_path = c / "_agent" / "prep" / "views" / "mistakes.html"
         self.assertTrue(mistakes_path.is_file())
-        check_overview(mistakes_path, "views/mistakes", full_overview)
+        check_overview(mistakes_path, "views/mistakes", full_overview, removed_overview)
 
         # 4) Overview XSS / placeholder re-injection hardening.
         cx = self.new_course("r19_xss")
@@ -1032,7 +1082,15 @@ class HtmlTests(PrepTestCase):
         [px] = self.add_points([
             point_spec(xss_name, chapter=xss_chapter, weight=3, criteria="XSS_CRIT 不进入总览"),
         ], course=cx)
-        self.course_set({"plan_md": xss_plan}, course=cx)
+        self.course_set({
+            "exam_notes": xss_plan,
+            "roadmap": [{
+                "chapter": xss_chapter,
+                "title": xss_plan,
+                "point_ids": [px],
+                "focus": xss_plan,
+            }],
+        }, course=cx)
         self.clue_add([
             {"content": xss_clue, "chapter": "第1章 </aside>@@overview@@",
              "source": "<script>alert('src')</script>"},
@@ -1041,7 +1099,8 @@ class HtmlTests(PrepTestCase):
             part("q1.1", [pt_ref(px, main=True)], prompt="R19 XSS 设问", answer="A", rubric="R"),
         ])
         rid_x, _, _ = self.draft_and_publish(payload_x, course=cx)
-        self.grade(rid_x, [gpart("q1.1", [res(px, "全对")], answer_text="作", analysis_md="析")], course=cx)
+        self.grade(rid_x, [gpart("q1.1", [res(px, "有错", ["方法"])],
+                                 answer_text="作", analysis_md="析")], course=cx)
         for label, path in (("xss-root", self.root_page(cx)), ("xss-view", self.view_page(rid_x, cx))):
             with self.subTest(page=label):
                 raw = path.read_text(encoding="utf-8")
@@ -1057,10 +1116,14 @@ class HtmlTests(PrepTestCase):
                 self.assertIn("&lt;/aside&gt;", raw, f"{label}: </aside> must be escaped")
                 ptext = panel.visible_text()
                 self.assertNotIn("XSS_CRIT", ptext, f"{label}: overview leaked criteria sentinel")
+                self.assertNotIn("PLAN_XSS", ptext,
+                                 f"{label}: removed plan section leaked into overview")
+                self.assertNotIn("CLUE_XSS", ptext,
+                                 f"{label}: removed clue section leaked into overview")
+                self.assertNotIn("PLAN_XSS", raw, f"{label}: raw page leaked exam notes/roadmap")
+                self.assertNotIn("CLUE_XSS", raw, f"{label}: raw page leaked clue content")
                 for literal in ("@@overview@@", "@@content@@", "</aside>",
-                                "<script>alert('ch')</script>", "<script>alert('name')</script>",
-                                "<script>alert('plan')</script>", "<script>alert('clue')</script>",
-                                "<script>alert('src')</script>"):
+                                "<script>alert('ch')</script>", "<script>alert('name')</script>"):
                     self.assertIn(literal, ptext, f"{label}: literal {literal!r} lost from overview text")
 
         # 5) All-excluded points: overview never says 尚未导入考点; shows non-scope hint + chapter.
@@ -1154,28 +1217,45 @@ class HtmlTests(PrepTestCase):
                                      f"{label} {pkey}: severity class mismatch; classes={cards[0].classes()}")
             css = css_text(dom)
             rules = iter_css_rules(css)
-            # .assessment.is-ok must be neutral gray-white, never the old pale-green #f5faf8.
+            # .assessment.is-ok must stay neutral: no pale-green fill (#f5faf8) / ok accent background.
             self.assertNotIn("#f5faf8", css.lower(),
                              f"{label}: old pale-green is-ok colour still present")
             ok_rules = [decl for _, sel, decl in rules if re.search(r"\.assessment\.is-ok\b", sel)]
             self.assertTrue(ok_rules, f"{label}: CSS .assessment.is-ok rule missing")
-            bg_vals = []
-            for decl in ok_rules:
-                m = re.search(r"(?:^|[;{\s])background\s*:\s*([^;]+)", decl)
-                if m:
-                    bg_vals.append(m.group(1).strip().lower())
-            self.assertTrue(bg_vals, f"{label}: .assessment.is-ok has no background: {ok_rules!r}")
             neutral = {"#fafbfc", "#f9fafb", "#f8fafc", "#fafafa", "#fbfbfb", "#fff", "#ffffff"}
-            self.assertTrue(any(v in neutral for v in bg_vals),
-                            f"{label}: .assessment.is-ok background must be neutral gray-white, got {bg_vals}")
-            # .analysis left border is neutral, never hard-coded var(--accent).
+            neutral_gray = {"#94a3b8", "#cbd5e1", "#64748b", "#475569", "#9ca3af", "#e2e8f0", "#f1f5f9"}
+            base_assessment = [decl for _, sel, decl in rules
+                               if re.sub(r"\s+", "", sel) == ".assessment"]
+            self.assertTrue(base_assessment, f"{label}: base .assessment rule missing")
+            base_bg_compact = re.sub(r"\s+", "", " ".join(base_assessment).lower())
+            self.assertTrue("background:var(--surface)" in base_bg_compact
+                            or any(v in base_bg_compact for v in neutral),
+                            f"{label}: base .assessment background must be neutral surface: {base_assessment!r}")
+            is_ok_decl = " ".join(ok_rules).lower()
+            for decl in ok_rules:
+                for m in re.finditer(r"(?:^|[;{\s])background(?:-color)?\s*:\s*([^;]+)", decl):
+                    val = m.group(1).strip().lower()
+                    self.assertTrue(val in neutral or val == "var(--surface)",
+                                    f"{label}: .assessment.is-ok background must be neutral, got {val!r}")
+            border_m = re.search(r"border-left-color\s*:\s*([^;}\s]+)", is_ok_decl)
+            self.assertIsNotNone(border_m,
+                                 f"{label}: .assessment.is-ok must define neutral border-left-color: {ok_rules!r}")
+            self.assertIn(border_m.group(1), neutral_gray,
+                          f"{label}: .assessment.is-ok border-left-color must be neutral gray, "
+                          f"got {border_m.group(1)!r}")
+            # .analysis inner left border is neutral, never hard-coded var(--accent).
             analysis_rules = [(sel, decl) for _, sel, decl in rules if re.search(r"\.analysis\b", sel)]
             self.assertTrue(analysis_rules, f"{label}: CSS .analysis rules missing")
             base_analysis = [decl for sel, decl in analysis_rules
                              if re.sub(r"\s+", "", sel) == ".analysis"]
             self.assertTrue(base_analysis, f"{label}: base .analysis rule missing")
-            self.assertRegex(base_analysis[0], r"border-left\s*:",
-                             f"{label}: base .analysis must define a neutral left border")
+            inner_rules = [(sel, decl) for sel, decl in analysis_rules
+                           if re.sub(r"\s+", "", sel) == ".analysis-inner"]
+            self.assertTrue(inner_rules, f"{label}: base .analysis-inner rule missing")
+            self.assertRegex(inner_rules[0][1], r"border-left\s*:",
+                             f"{label}: base .analysis-inner must define a neutral left border")
+            self.assertIn("#cbd5e1", inner_rules[0][1].lower(),
+                          f"{label}: .analysis-inner left border must use neutral #cbd5e1")
             for sel, decl in analysis_rules:
                 compact = re.sub(r"\s+", "", decl).lower()
                 if "border-left" in compact:
@@ -1196,26 +1276,32 @@ class HtmlTests(PrepTestCase):
             main_js = script_texts(dom)[-1]
             self.assertRegex(
                 main_js,
-                r"function\s+headerH\s*\(\s*\)\s*\{\s*return\s+header\s*\?\s*header\.offsetHeight\s*:\s*64\s*;?\s*\}",
+                r"function\s+headerH\s*\(\s*\)\s*\{\s*return\s+header\s*\?\s*header\.offsetHeight\s*:\s*60\s*;?\s*\}",
                 f"{label}: headerH() helper missing or malformed")
-            filter_m = re.search(r"function\s+filter\s*\(\s*\)\s*\{([\s\S]*?)\n\}", main_js)
-            self.assertIsNotNone(filter_m, f"{label}: filter() function missing")
+            filter_m = re.search(r"function\s+applyFilter\s*\(\s*\)\s*\{([\s\S]*?)\n\}", main_js)
+            self.assertIsNotNone(filter_m, f"{label}: applyFilter() function missing")
             self.assertRegex(filter_m.group(1), r"syncHeaderHeight\s*\(\s*\)",
-                             f"{label}: filter() must call syncHeaderHeight()")
-            toggle_m = re.search(r"toggle\.onclick\s*=\s*\(\)\s*=>\s*\{([\s\S]*?)\n\};", main_js)
-            self.assertIsNotNone(toggle_m, f"{label}: toggle.onclick handler missing")
+                             f"{label}: applyFilter() must call syncHeaderHeight()")
+            toggle_m = re.search(
+                r"toggle\.addEventListener\(\s*['\"]click['\"]\s*,\s*\(\)\s*=>\s*\{([\s\S]*?)\n\}\);",
+                main_js)
+            self.assertIsNotNone(toggle_m, f"{label}: toggle click handler missing")
             tb = toggle_m.group(1)
             tb_compact = re.sub(r"\s+", "", tb)
+            self.assertIn("classList.toggle('plain')", tb_compact,
+                          f"{label}: toggle handler must toggle plain class")
+            self.assertIn("applyFilter()", tb_compact,
+                          f"{label}: toggle handler must call applyFilter()")
             self.assertIn("syncHeaderHeight()", tb,
-                          f"{label}: toggle.onclick must call syncHeaderHeight()")
+                          f"{label}: toggle handler must call syncHeaderHeight()")
             self.assertIn("headerH()+24", tb_compact,
-                          f"{label}: toggle.onclick anchor threshold must use headerH()+24")
+                          f"{label}: toggle handler anchor threshold must use headerH()+24")
             self.assertNotIn("bottom>120", tb_compact,
-                             f"{label}: toggle.onclick still hardcodes 120")
-            self.assertLess(tb.index("classList.toggle('plain')"), tb.index("syncHeaderHeight()"),
-                            f"{label}: syncHeaderHeight must run after classList.toggle")
-            self.assertLess(tb.index("filter()"), tb.index("syncHeaderHeight()"),
-                            f"{label}: syncHeaderHeight must run after filter()")
+                             f"{label}: toggle handler still hardcodes 120")
+            self.assertLess(tb.index("classList.toggle('plain')"), tb.index("applyFilter()"),
+                            f"{label}: applyFilter must run after classList.toggle")
+            self.assertLess(tb.index("applyFilter()"), tb.index("syncHeaderHeight()"),
+                            f"{label}: syncHeaderHeight must run after applyFilter")
             self.assertLess(tb.index("syncHeaderHeight()"), tb.index("headerH()+24"),
                             f"{label}: syncHeaderHeight must run before anchor calculation")
             locate_m = re.search(r"function\s+locate\s*\(\s*\)\s*\{([\s\S]*?)\n\}", main_js)
@@ -1227,3 +1313,271 @@ class HtmlTests(PrepTestCase):
                              f"{label}: locate() still hardcodes 145")
             self.assertNotIn("bottom>120", main_js, f"{label}: hardcoded 120 scroll threshold remains")
             self.assertNotIn(">145", main_js, f"{label}: hardcoded 145 scroll threshold remains")
+
+    # ------------------------------------------------------------------
+    # R25
+    # ------------------------------------------------------------------
+    def test_R25_v04_portal_ui_filter_bar_rich_and_overview(self):
+        """R25: v0.4 portal removes answer folding, adds rich ol/br, filter chips, slim 3-block overview, nav dots and rubric-box."""
+        c = self.new_course("r25", course_name="R25 门户课程", exam_date="2026-12-20")
+        crit_sentinel = "R25_CRITERIA_SENTINEL_NOT_IN_OVERVIEW"
+        pa, pb, pc, pd = self.add_points([
+            point_spec("R25 考点甲", chapter="第1章 基础", weight=2,
+                       criteria=f"{crit_sentinel} 验收标准"),
+            point_spec("R25 考点乙", chapter="第1章 基础", weight=2),
+            point_spec("R25 考点丙", chapter="第2章 提升", weight=2),
+            point_spec("R25 考点丁", chapter="第2章 提升", weight=2),
+        ], course=c)
+        self.course_set({
+            "exam_notes": "R25_NOTES_SENTINEL 稍后核对",
+            "roadmap": [{
+                "chapter": "第1章 基础",
+                "title": "R25_ROADMAP_SENTINEL",
+                "point_ids": [pa, pb],
+                "focus": "R25_FOCUS_SENTINEL",
+            }],
+            "preferences": ["R25_PREF_SENTINEL 每次三问"],
+        }, course=c)
+        clue_ids = self.clue_add([
+            {"content": "R25_CLUE_SENTINEL 待确认", "chapter": "第1章 基础", "source": "课堂"},
+        ], course=c)
+        self.assertEqual(len(clue_ids), 1)
+
+        long_answer = "R25 长标答开头 " + ("解析步骤" * 160) + " R25_LONG_ANSWER_TAIL_MARKER"
+        self.assertGreater(len(long_answer), 500)
+        multi_para = "R25_MULTI_P1 第一段内容\n\nR25_MULTI_P2 第二段内容\n\nR25_MULTI_P3 第三段内容"
+        rich_answer = ("1. R25_OL_ONE 第一步\n"
+                       "2. R25_OL_TWO 第二步\n"
+                       "3. R25_OL_THREE 第三步\n\n"
+                       "4. R25_OL_FOUR 第四步\n"
+                       "5. R25_OL_FIVE 第五步")
+        prompt_br = "R25_BR_LINE_ONE 第一行\nR25_BR_LINE_TWO 第二行"
+        payload = simple_paper("R25 门户轮", [
+            part("q1.1", [pt_ref(pa, main=True)], prompt="R25_PROMPT_Q11",
+                 answer=long_answer, rubric="R25_RUBRIC_Q11 采分点细则"),
+            part("q1.2", [pt_ref(pb, main=True)], prompt="R25_PROMPT_Q12",
+                 answer=multi_para, rubric="R25_RUBRIC_Q12 采分点细则"),
+            part("q1.3", [pt_ref(pc, main=True)], prompt=prompt_br,
+                 answer=rich_answer, rubric="R25_RUBRIC_Q13 采分点细则"),
+            part("q1.4", [pt_ref(pd, main=True)], prompt="R25_PROMPT_Q14",
+                 answer="R25_ANSWER_Q14", rubric="R25_RUBRIC_Q14 采分点细则"),
+        ])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        self.grade(rid, [
+            gpart("q1.1", [res(pa, "有错", ["原理"])], answer_text="R25_USER_Q11", analysis_md="R25_AN_Q11"),
+            gpart("q1.2", [res(pb, "粗心", ["计算"])], answer_text="R25_USER_Q12", analysis_md="R25_AN_Q12"),
+            gpart("q1.3", [res(pc, "全对")], answer_text="R25_USER_Q13", analysis_md="R25_AN_Q13"),
+            gpart("q1.4", [res(pd, "粗心", ["计算"])], answer_text="R25_USER_Q14", analysis_md="R25_AN_Q14"),
+        ], course=c)
+        mk = self.ok_json("export", "mistakes", "--html", course=c)
+        self.assertEqual(mk.get("count"), 3, f"expected 3 mistake items: {mk!r}")
+        mistakes_path = c / "_agent" / "prep" / "views" / "mistakes.html"
+        self.assertTrue(mistakes_path.is_file())
+
+        def check_no_fold(dom, raw, label):
+            sheet = find_by_id(dom, "sheet")
+            self.assertIsNotNone(sheet, f"{label}: #sheet missing")
+            self.assertEqual(sheet.find_all(tag="details"), [],
+                             f"{label}: #sheet must contain zero <details> answer folds")
+            all_details = dom.find_all(tag="details")
+            self.assertEqual(len(all_details), 1,
+                             f"{label}: only the left-nav <details open> is allowed, got {len(all_details)}")
+            self.assertEqual(all_details[0].parent.tag, "nav",
+                             f"{label}: sole <details> must be the left-nav element")
+            self.assertIn("open", all_details[0].attrs, f"{label}: nav <details> must be open")
+            self.assertNotIn("查看完整标答", raw, f"{label}: removed fold label 查看完整标答 present")
+            self.assertNotIn("完整推导", raw, f"{label}: removed fold label 完整推导 present")
+
+        def check_full_answers(sheet, label):
+            stext = sheet.visible_text()
+            self.assertIn(long_answer, stext, f"{label}: long no-blank answer must be fully displayed")
+            for para in multi_para.split("\n\n"):
+                self.assertIn(para, stext, f"{label}: multi-paragraph answer paragraph missing: {para!r}")
+            self.assertIn("R25_LONG_ANSWER_TAIL_MARKER", stext)
+
+        def check_rich(dom, label):
+            s13 = find_part_section(dom, "q1.3")
+            ols = s13.find_all(tag="ol")
+            self.assertEqual(len(ols), 2, f"{label}: expected two <ol> lists in q1.3 answer")
+            self.assertNotIn("start", ols[0].attrs,
+                             f"{label}: 1. list must render plain <ol> without start attr")
+            self.assertEqual([li.text().strip() for li in ols[0].find_all(tag="li")],
+                             ["R25_OL_ONE 第一步", "R25_OL_TWO 第二步", "R25_OL_THREE 第三步"])
+            self.assertEqual(ols[1].attrs.get("start"), "4",
+                             f"{label}: 4. list must render <ol start=\"4\">")
+            self.assertEqual([li.text().strip() for li in ols[1].find_all(tag="li")],
+                             ["R25_OL_FOUR 第四步", "R25_OL_FIVE 第五步"])
+            prompt_rich = s13.find(cls="rich")
+            self.assertIsNotNone(prompt_rich, f"{label}: q1.3 prompt .rich missing")
+            self.assertEqual(len(prompt_rich.find_all(tag="br")), 1,
+                             f"{label}: single newline inside a paragraph must render one <br>")
+            self.assertIn("R25_BR_LINE_ONE 第一行", prompt_rich.text())
+            self.assertIn("R25_BR_LINE_TWO 第二行", prompt_rich.text())
+
+        def check_filter_bar(dom, label):
+            bar = find_by_id(dom, "filter-bar")
+            self.assertIsNotNone(bar, f"{label}: #filter-bar missing")
+            self.assertIsNone(find_by_id(dom, "filter-select"), f"{label}: #filter-select must be gone")
+            self.assertEqual(dom.find_all(tag="select"), [],
+                             f"{label}: filter bar must not use native <select>")
+            sections = [n for n in dom.descendants()
+                        if n.tag == "section" and n.has_class("part")]
+            self.assertTrue(sections, f"{label}: no section.part found")
+            token_counts = {}
+            for sec in sections:
+                for tok in set((sec.attrs.get("data-filters") or "").split()):
+                    token_counts[tok] = token_counts.get(tok, 0) + 1
+            chips = bar.find_all(cls="f-chip")
+            by_filter = {}
+            for chip in chips:
+                self.assertIn("data-filter", chip.attrs, f"{label}: chip missing data-filter")
+                cnt_node = chip.find(cls="f-cnt")
+                self.assertIsNotNone(cnt_node, f"{label}: chip missing .f-cnt")
+                by_filter[chip.attrs["data-filter"]] = int(cnt_node.text().strip())
+            self.assertIn("", by_filter, f"{label}: 全部 chip missing")
+            self.assertEqual(by_filter[""], len(sections),
+                             f"{label}: 全部 count must equal section.part count")
+            all_chip = next(ch for ch in chips if ch.attrs.get("data-filter") == "")
+            self.assertIn("全部", all_chip.text())
+            expected = {tok: cnt for tok, cnt in token_counts.items() if cnt > 0}
+            self.assertEqual({k: v for k, v in by_filter.items() if k != ""}, expected,
+                             f"{label}: chip counts must match matching section.part counts")
+            all_possible = {"r:有错", "r:粗心", "r:非独立", "r:全对", "r:未做", "r:废题",
+                            "c:记忆", "c:原理", "c:方法", "c:审题", "c:计算", "c:漏写"}
+            for zero in all_possible - set(expected):
+                self.assertNotIn(zero, by_filter, f"{label}: count=0 chip {zero} must not render")
+            return by_filter
+
+        def check_overview(dom, label, passed=1, total=4):
+            btn = find_by_id(dom, "overview-btn")
+            self.assertIsNotNone(btn, f"{label}: #overview-btn missing")
+            self.assertIsNotNone(btn.find(tag="svg"),
+                                 f"{label}: #overview-btn must inline <svg> progress ring")
+            self.assertTrue(btn.find_all(tag="circle"),
+                            f"{label}: #overview-btn progress ring circles missing")
+            ratio = btn.find(cls="ov-ratio")
+            self.assertIsNotNone(ratio, f"{label}: .ov-ratio missing")
+            self.assertEqual(ratio.text().strip(), f"{passed}/{total}",
+                             f"{label}: .ov-ratio must show exact passed/total")
+            panel = find_by_id(dom, "overview-panel")
+            self.assertIsNotNone(panel, f"{label}: #overview-panel missing")
+            for cls in ("ov-pct", "ov-stack", "ov-stats", "ov-due"):
+                self.assertIsNotNone(panel.find(cls=cls), f"{label}: overview missing .{cls}")
+            self.assertEqual(panel.find(cls="ov-pct").text().strip(), "25%",
+                             f"{label}: .ov-pct mismatch for 1/4")
+            self.assertEqual(len(panel.find_all(cls="ov-stat")), 4,
+                             f"{label}: overview must contain 4 .ov-stat cells")
+            stack = panel.find(cls="ov-stack")
+            stack_cls = {cl for seg in stack.find_all(tag="span") for cl in seg.classes()}
+            self.assertIn("seg-ok", stack_cls, f"{label}: .ov-stack missing passed segment")
+            self.assertIn("seg-retest", stack_cls, f"{label}: .ov-stack missing retest segment")
+            ptext = panel.visible_text()
+            self.assertIn("待优先回炉", ptext, f"{label}: overview missing 待优先回炉")
+            self.assertIn("分章进度", ptext, f"{label}: overview missing 分章进度")
+            causes = [n.text().strip() for n in panel.find_all(cls="ov-cause")]
+            self.assertTrue(causes, f"{label}: 待优先回炉 missing .ov-cause")
+            self.assertIn("原理", causes, f"{label}: .ov-cause missing 原理")
+            self.assertIn("计算", causes, f"{label}: .ov-cause missing 计算")
+            self.assertTrue(panel.find_all(cls="ov-mini-stack"),
+                            f"{label}: 分章进度 missing .ov-mini-stack")
+            for banned in ("复习计划", "待处理线索", crit_sentinel,
+                           "R25_NOTES_SENTINEL", "R25_ROADMAP_SENTINEL", "R25_CLUE_SENTINEL"):
+                self.assertNotIn(banned, ptext,
+                                 f"{label}: overview panel must not contain {banned!r}")
+
+        pages = [
+            ("root-review", self.root_page(c), "mode-review"),
+            ("history-r1", self.view_page(rid, c), "mode-review"),
+            ("mistakes", mistakes_path, "mode-mistakes"),
+        ]
+        for label, path, mode_cls in pages:
+            raw = path.read_text(encoding="utf-8")
+            dom = parse_html(raw)
+            check_no_fold(dom, raw, label)
+            sheet = find_by_id(dom, "sheet")
+            check_full_answers(sheet, label)
+            if label != "mistakes":
+                check_rich(dom, label)
+            by_filter = check_filter_bar(dom, label)
+            if label == "mistakes":
+                self.assertEqual(by_filter, {"": 3, "r:有错": 1, "r:粗心": 2,
+                                             "c:原理": 1, "c:计算": 2})
+            else:
+                self.assertEqual(by_filter, {"": 4, "r:有错": 1, "r:粗心": 2, "r:全对": 1,
+                                             "c:原理": 1, "c:计算": 2})
+            check_overview(dom, label)
+            pill = find_by_id(dom, "mode-pill")
+            self.assertIsNotNone(pill, f"{label}: #mode-pill missing")
+            self.assertEqual(pill.tag, "span", f"{label}: mode label must be <span>")
+            self.assertTrue(pill.has_class("mode-pill"), f"{label}: #mode-pill missing mode-pill class")
+            self.assertTrue(pill.has_class(mode_cls),
+                            f"{label}: mode pill class mismatch: {pill.classes()}")
+            nav = dom.find(tag="nav")
+            self.assertIsNotNone(nav, f"{label}: nav missing")
+            subs = [a for a in nav.find_all(tag="a") if a.has_class("sub")]
+            self.assertTrue(subs, f"{label}: nav a.sub missing")
+            dot_classes = []
+            for a in subs:
+                dots = [n for n in a.descendants() if n.has_class("nav-dot")]
+                self.assertEqual(len(dots), 1,
+                                 f"{label}: each review nav a.sub must carry one .nav-dot")
+                dc = [cl for cl in dots[0].classes() if cl.startswith("dot-")]
+                self.assertEqual(len(dc), 1,
+                                 f"{label}: nav dot must have one dot-* class: {dots[0].classes()}")
+                dot_classes.append(dc[0])
+            if label == "mistakes":
+                self.assertEqual(dot_classes, ["dot-err", "dot-slip", "dot-slip"])
+            else:
+                self.assertEqual(dot_classes, ["dot-err", "dot-slip", "dot-ok", "dot-slip"])
+            sections = [n for n in dom.descendants()
+                        if n.tag == "section" and n.has_class("part")]
+            for sec in sections:
+                rb = sec.find(cls="rubric-box")
+                self.assertIsNotNone(rb, f"{label}: {sec.id} missing .rubric-box")
+                self.assertIn("采分点", rb.text(), f"{label}: {sec.id} .rubric-box must label 采分点")
+                self.assertIsNotNone(rb.find(cls="rich"),
+                                     f"{label}: {sec.id} .rubric-box rich body missing")
+            rubric_markers = {"q1.1": "R25_RUBRIC_Q11", "q1.2": "R25_RUBRIC_Q12",
+                              "q1.3": "R25_RUBRIC_Q13", "q1.4": "R25_RUBRIC_Q14"}
+            for pkey in (("q1.1", "q1.2", "q1.4") if label == "mistakes"
+                         else ("q1.1", "q1.2", "q1.3", "q1.4")):
+                rb = find_part_section(dom, pkey).find(cls="rubric-box")
+                self.assertIsNotNone(rb, f"{label}: {pkey} rubric-box missing")
+                self.assertIn(rubric_markers[pkey], rb.text(),
+                              f"{label}: {pkey} rubric content not inside .rubric-box")
+
+        # Pending paper-state page: no filter bar, no nav dots, paper mode pill, zero answer/rubric leakage.
+        self.draft_and_publish(simple_paper("R25 待批卷", [
+            part("q2.1", [pt_ref(pc, main=True)], prompt="R25_PENDING_PROMPT",
+                 answer="R25_PENDING_ANSWER_SENTINEL", rubric="R25_PENDING_RUBRIC_SENTINEL"),
+        ]), course=c)
+        pending_raw = self.root_page(c).read_text(encoding="utf-8")
+        pending_dom = parse_html(pending_raw)
+        self.assertIn("R25_PENDING_PROMPT", pending_raw)
+        for leaked in ("R25_PENDING_ANSWER_SENTINEL", "R25_PENDING_RUBRIC_SENTINEL",
+                       "R25_LONG_ANSWER_TAIL_MARKER", "R25_MULTI_P1", "R25_MULTI_P2",
+                       "R25_MULTI_P3", "R25_OL_ONE", "R25_RUBRIC_Q11", crit_sentinel):
+            self.assertNotIn(leaked, pending_raw, f"待批改 paper page leaked {leaked!r}")
+        self.assertIsNone(find_by_id(pending_dom, "filter-bar"),
+                          "待批改 paper page must not contain #filter-bar")
+        self.assertIsNone(find_by_id(pending_dom, "filter-select"))
+        self.assertEqual(pending_dom.find_all(tag="select"), [])
+        self.assertEqual(pending_dom.find_all(cls="nav-dot"), [],
+                         "待批改 paper page must not contain any .nav-dot")
+        pnav = pending_dom.find(tag="nav")
+        self.assertIsNotNone(pnav)
+        psubs = [a for a in pnav.find_all(tag="a") if a.has_class("sub")]
+        self.assertTrue(psubs, "待批改 paper nav a.sub missing")
+        for a in psubs:
+            self.assertEqual([n for n in a.descendants() if n.has_class("nav-dot")], [],
+                             "待批改 paper nav a.sub must not carry .nav-dot")
+        ppill = find_by_id(pending_dom, "mode-pill")
+        self.assertIsNotNone(ppill)
+        self.assertEqual(ppill.tag, "span")
+        self.assertTrue(ppill.has_class("mode-paper"), ppill.classes())
+        check_no_fold(pending_dom, pending_raw, "pending-paper")
+        check_overview(pending_dom, "pending-paper")
+        psheet = find_by_id(pending_dom, "sheet")
+        self.assertIn("R25_PENDING_PROMPT", psheet.visible_text())
+        self.assertIsNone(psheet.find(cls="assessment"))
+        self.assertIsNone(psheet.find(cls="rubric-box"))
