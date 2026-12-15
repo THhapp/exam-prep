@@ -13,21 +13,18 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import itertools
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote, unquote_to_bytes
+from urllib.parse import unquote_to_bytes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PREP_SCRIPT = REPO_ROOT / "skills" / "exam-prep" / "scripts" / "prep.py"
@@ -275,7 +272,7 @@ class PrepTestCase(unittest.TestCase):
     def ok_json(self, *args, **kw):
         return self.ok(*args, **kw).json()
 
-    def fail(self, *args, **kw):
+    def expect_fail(self, *args, **kw):
         expect_code = kw.pop("expect_code", 1)
         r = self.run_cli(*args, **kw)
         self.assertNotEqual(r.returncode, 0, "expected a non-zero exit\n" + fmt_cli(r))
@@ -357,15 +354,6 @@ class PrepTestCase(unittest.TestCase):
         self.assertIn("reminder", data)
         return data
 
-    def draft_fail_or_publish(self, payload, course=None):
-        """Draft then publish; return the first rejecting result (if any)."""
-        r = self.run_cli("round", "draft", obj=payload, use_file=True, course=course)
-        if r.returncode != 0:
-            return r, None
-        rid = norm_id(r.json()["round_id"])
-        r2 = self.run_cli("round", "publish", str(rid), course=course)
-        return r2, rid
-
     def publish(self, rid, course=None):
         data = self.ok_json("round", "publish", str(rid), course=course)
         self.assertEqual(data.get("state"), "待批改", f"publish state mismatch: {data!r}")
@@ -384,8 +372,8 @@ class PrepTestCase(unittest.TestCase):
         return data
 
     def grade_fail(self, rid, parts, use_file=False, course=None):
-        return self.fail("round", "grade", str(rid), obj={"parts": parts},
-                         use_file=use_file, course=course)
+        return self.expect_fail("round", "grade", str(rid), obj={"parts": parts},
+                                use_file=use_file, course=course)
 
     def show(self, rid, *flags, course=None):
         return self.ok_json("round", "show", str(rid), *flags, "--json", course=course)
