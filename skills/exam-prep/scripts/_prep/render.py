@@ -1,4 +1,4 @@
-"""exam-prep v0.3 模块化引擎·富文本词法解析与全内联离线 HTML 渲染。"""
+"""exam-prep v0.4 模块化引擎·富文本词法解析与全内联离线 HTML 门户渲染。"""
 import base64
 import contextlib
 import html
@@ -6,23 +6,24 @@ import json
 import os
 import re
 import tempfile
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .derive import derive_all
 from .store import (
+    CAUSES,
     EMPTY_ROOT_HTML,
-    FILTER_OPTIONS,
     KATEX_PATH,
     MIME,
     R_CLASS,
     TEMPLATE_PATH,
-    clue_view,
     course_dict,
     load_round_rows,
     now_utc,
     pick_root_round,
     points_map,
+    today_local,
 )
 
 
@@ -31,7 +32,7 @@ def esc(text):
 
 
 def math_span(content, block):
-    return f'<span class="math" data-block="{1 if block else 0}">{esc(content)}</span>'
+    return f'<span class="math" data-block="{1 if block else 0}">{esc(content.replace("\x00", "\n"))}</span>'
 
 
 def _escaped(text, idx):
@@ -52,11 +53,30 @@ def inline(text):
             i += 2
             continue
         if c == "`":
-            j = text.find("`", i + 1)
-            if j != -1:
-                out.append("<code>" + esc(text[i + 1:j]) + "</code>")
-                i = j + 1
+            k = 1
+            while i + k < n and text[i + k] == "`":
+                k += 1
+            fence = "`" * k
+            j = i + k
+            close = -1
+            while True:
+                j = text.find(fence, j)
+                if j == -1:
+                    break
+                if (j == 0 or text[j - 1] != "`") and (j + k == n or text[j + k] != "`"):
+                    close = j
+                    break
+                j += 1
+            if close != -1:
+                inner = text[i + k:close]
+                if len(inner) >= 2 and inner[0] == " " and inner[-1] == " " and inner.strip(" "):
+                    inner = inner[1:-1]
+                out.append("<code>" + esc(inner) + "</code>")
+                i = close + k
                 continue
+            out.append(esc(fence))
+            i += k
+            continue
         if c == "\\" and i + 1 < n and text[i + 1] == "(" and not _escaped(text, i):
             j = text.find("\\)", i + 2)
             if j != -1:
@@ -68,10 +88,13 @@ def inline(text):
                 out.append("$")
                 i += 1
                 continue
-            if (i == 0 or text[i - 1] != "$") and i + 1 < n and not text[i + 1].isspace():
-                close, line_end = -1, text.find("\n", i + 1)
-                if line_end == -1:
-                    line_end = n
+            if (i == 0 or text[i - 1] != "$") and i + 1 < n and not text[i + 1].isspace() and text[i + 1] != "\x00":
+                close = -1
+                line_end = n
+                for stop in ("\n", "\x00"):
+                    pos = text.find(stop, i + 1)
+                    if pos != -1 and pos < line_end:
+                        line_end = pos
                 for j in range(i + 1, line_end):
                     if text[j] == "$" and not (j + 1 < n and text[j + 1] == "$") \
                             and not text[j - 1].isspace() and not _escaped(text, j):
@@ -108,6 +131,13 @@ def _is_table_sep(line):
 
 _AMOUNT_TEXT = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
 _CLOSE_PUNCT = "|,.;:!?)]}，。；：！？）》】"
+_OL_ITEM = re.compile(r"^\s*(\d{1,9})\.\s+")
+_UL_ITEM = re.compile(r"^\s*-\s+")
+
+
+def _inline_para(lines):
+    """整段解析行内语法并把单换行转为 <br>（兼容跨行 **加粗**、`代码`、\\(...\\)）。"""
+    return inline("\x00".join(lines)).replace("\x00", "<br>")
 
 
 def _dollar_looks_cross_cell(s, i, close):
@@ -254,7 +284,7 @@ def _parse_table(lines, i, caption_html):
 
 
 def rich_blocks(text):
-    """块级优先级：围栏代码块 → 块级 $$...$$ → 表格/列表/普通段落（空行分段，块内空行不切断）。"""
+    """块级优先级：围栏代码块 → 块级 $$...$$ → 表格/无序列表/有序列表/段落（段落内保留单换行 <br>）。"""
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     blocks, table_buf, i, n = [], [], 0, len(lines)
 
@@ -299,7 +329,7 @@ def rich_blocks(text):
                     i += 1
                     blocks.append(("math", math_span("\n".join(buf).strip(), True)))
                 else:
-                    blocks.append(("p", "<p>" + inline("$$" + "\n".join(buf)) + "</p>"))
+                    blocks.append(("p", "<p>" + _inline_para(["$$" + buf[0]] + buf[1:]) + "</p>"))
                     continue
             if tail.strip():
                 blocks.append(("p", "<p>" + inline(tail.strip()) + "</p>"))
@@ -313,46 +343,51 @@ def rich_blocks(text):
             tbl, i = _parse_table(lines, i, None)
             table_buf.append(tbl)
             continue
-        if re.match(r"^\s*-\s+", line):
+        if _UL_ITEM.match(line):
             flush_tables()
             items = []
-            while i < n and re.match(r"^\s*-\s+", lines[i]):
-                items.append("<li>" + inline(re.sub(r"^\s*-\s+", "", lines[i], count=1)) + "</li>")
+            while i < n and _UL_ITEM.match(lines[i]):
+                items.append("<li>" + inline(_UL_ITEM.sub("", lines[i], count=1)) + "</li>")
                 i += 1
             blocks.append(("ul", "<ul>" + "".join(items) + "</ul>"))
+            continue
+        ol_match = _OL_ITEM.match(line)
+        if ol_match:
+            flush_tables()
+            start_num = int(ol_match.group(1))
+            expected = start_num
+            items = []
+            while i < n:
+                m = _OL_ITEM.match(lines[i])
+                if not m or int(m.group(1)) != expected:
+                    break
+                items.append("<li>" + inline(_OL_ITEM.sub("", lines[i], count=1)) + "</li>")
+                expected += 1
+                i += 1
+            start_attr = f' start="{start_num}"' if start_num != 1 else ""
+            blocks.append(("ol", f"<ol{start_attr}>" + "".join(items) + "</ol>"))
             continue
         para, i = [line], i + 1
         while i < n:
             nxt = lines[i]
             ns = nxt.strip()
-            if not ns or ns.startswith("```") or ns.startswith("$$") or re.match(r"^\s*-\s+", nxt):
+            if not ns or ns.startswith("```") or ns.startswith("$$") or _UL_ITEM.match(nxt):
+                break
+            m_ol = _OL_ITEM.match(nxt)
+            if m_ol and int(m_ol.group(1)) == 1:
                 break
             if _has_table_pipe(nxt) and i + 1 < n and _is_table_sep(lines[i + 1]):
                 break
             para.append(nxt)
             i += 1
         flush_tables()
-        blocks.append(("p", "<p>" + inline("\n".join(para)) + "</p>"))
+        blocks.append(("p", "<p>" + _inline_para(para) + "</p>"))
     flush_tables()
     return blocks
 
 
 def rich(text):
     return "".join(h for _, h in rich_blocks(text))
-
-
-def rich_fold_answer(text):
-    """长标答折叠：仅在顶层普通段落空行处切分；无空行超长整体折叠。"""
-    blocks = rich_blocks(text)
-    body = "".join(h for _, h in blocks)
-    if len(text or "") <= 200:
-        return body
-    split = next((k for k in range(1, len(blocks)) if blocks[k - 1][0] == "p"), None)
-    if split is None:
-        return "<details><summary>查看完整标答</summary>" + body + "</details>"
-    head = "".join(h for _, h in blocks[:split])
-    tail = "".join(h for _, h in blocks[split:])
-    return head + "<details><summary>完整推导</summary>" + tail + "</details>"
 
 
 def asset_data_uri(paths, filename):
@@ -381,8 +416,7 @@ def fmt_time(ts):
     return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def render_overview_html(conn):
-    """右上角总览浮层：只展示进度/状态/计划/线索，绝不包含 criteria、原题、标答或采分点。"""
+def _overview_metrics(conn):
     course = course_dict(conn)
     derived = derive_all(conn)
     valid = [(pd, d) for pd, d in derived.values() if pd["status"] == "有效"]
@@ -391,8 +425,10 @@ def render_overview_html(conn):
     counts = {"已过": 0, "初步过": 0, "待复测": 0, "未测": 0}
     chapters = {}
     for pd, d in valid:
-        ch = chapters.setdefault(pd["chapter"], {"chapter": pd["chapter"], "passed": 0, "total": 0,
-                                                 "retest": 0, "excluded": 0})
+        ch = chapters.setdefault(pd["chapter"], {
+            "chapter": pd["chapter"], "passed": 0, "prelim": 0, "retest": 0, "untested": 0,
+            "total": 0, "excluded": 0,
+        })
         if pd["scope"] != "考内":
             ch["excluded"] += 1
             continue
@@ -401,25 +437,12 @@ def render_overview_html(conn):
         ch["total"] += 1
         if state == "已过":
             ch["passed"] += 1
+        elif state == "初步过":
+            ch["prelim"] += 1
         elif state == "待复测":
             ch["retest"] += 1
-    total = len(active)
-    passed = counts["已过"]
-
-    out = ['<div class="ov">']
-    out.append('<div class="ov-sec"><div class="ov-h">总进度</div>'
-               f'<div class="ov-progress-line"><strong>已过 {passed} / 考内 {total}</strong>'
-               f'<span>初步过 {counts["初步过"]} · 待复测 {counts["待复测"]} · 未测 {counts["未测"]}</span></div>')
-    if total:
-        pct = f"{passed / total * 100:.1f}%"
-        out.append(f'<div class="ov-bar" role="progressbar" aria-valuemin="0" aria-valuemax="{total}" '
-                   f'aria-valuenow="{passed}"><span style="width:{pct}"></span></div>')
-    elif not valid:
-        out.append('<div class="ov-empty">尚未导入考点</div>')
-    else:
-        out.append(f'<div class="ov-empty">当前无考内考点（另有 {excluded} 个考点已标为不考/了解）</div>')
-    out.append('</div>')
-
+        else:
+            ch["untested"] += 1
     priority = [(pd, d) for pd, d in active if d["state"] in ("待复测", "初步过")]
 
     def sort_key(item):
@@ -429,65 +452,200 @@ def render_overview_html(conn):
                 (seq is not None, seq or 0), pd["id"])
 
     priority.sort(key=sort_key)
+    return {
+        "course": course, "all_points": len(derived), "valid": valid, "active": active, "excluded": excluded,
+        "counts": counts, "total": len(active), "passed": counts["已过"],
+        "chapters": list(chapters.values()), "priority": priority,
+    }
+
+
+def _stacked_bar_html(passed, prelim, retest, total, cls):
+    if total <= 0:
+        return ""
+    segs = []
+    for n, sc in ((passed, "seg-ok"), (prelim, "seg-prelim"), (retest, "seg-retest")):
+        if n > 0:
+            segs.append(f'<span class="{sc}" style="width:{n / total * 100:.2f}%"></span>')
+    return (f'<div class="{cls}" role="progressbar" aria-valuemin="0" aria-valuemax="{total}" '
+            f'aria-valuenow="{passed}">{"".join(segs)}</div>')
+
+
+def _exam_due_badge(exam_date):
+    if not exam_date:
+        return ""
+    try:
+        target = datetime.strptime(exam_date, "%Y-%m-%d").date()
+        delta = (target - today_local()).days
+    except ValueError:
+        return f'<span class="ov-due">{esc(exam_date)}</span>'
+    if delta > 0:
+        txt = f"距考 {delta} 天"
+    elif delta == 0:
+        txt = "今日考试"
+    else:
+        txt = f"考试日 {exam_date[5:]}"
+    return f'<span class="ov-due" title="考试日期：{esc(exam_date)}">{esc(txt)}</span>'
+
+
+def _ov_btn_html(passed, total):
+    ratio = (passed / total) if total > 0 else 0.0
+    circ = 37.7
+    offset = circ * (1.0 - ratio)
+    ring = (f'<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">'
+            f'<circle cx="8" cy="8" r="6" fill="none" stroke="#dce4ee" stroke-width="2.2"/>'
+            f'<circle cx="8" cy="8" r="6" fill="none" stroke="#0f766e" stroke-width="2.2" '
+            f'stroke-linecap="round" stroke-dasharray="{circ:.1f}" stroke-dashoffset="{offset:.1f}" '
+            f'transform="rotate(-90 8 8)"/></svg>')
+    return (f'<button id="overview-btn" class="ov-btn" type="button" aria-expanded="false" '
+            f'aria-controls="overview-panel">{ring}<span>总览</span>'
+            f'<span class="ov-ratio">{passed}/{total}</span></button>')
+
+
+def render_overview_button(conn, metrics=None):
+    m = metrics if metrics is not None else _overview_metrics(conn)
+    return _ov_btn_html(m["passed"], m["total"])
+
+
+def render_overview_html(conn, metrics=None):
+    """右上角总览浮层：只展示总进度、待优先回炉与分章进度，绝不包含计划、线索、criteria、原题或标答。"""
+    m = metrics if metrics is not None else _overview_metrics(conn)
+    course, counts, total, passed = m["course"], m["counts"], m["total"], m["passed"]
+    out = ['<div class="ov">']
+
+    pct_txt = f"{int(passed * 100 / total + 0.5)}%" if total else "0%"
+    due = _exam_due_badge(course.get("exam_date"))
+    out.append('<div class="ov-sec"><div class="ov-h"><span>总进度</span></div>'
+               f'<div class="ov-hero-top"><div class="ov-hero-num"><span class="ov-pct">{pct_txt}</span>'
+               f'<span class="ov-sub">已过 {passed} / 考内 {total}</span></div>{due}</div>')
+    if total:
+        out.append(_stacked_bar_html(passed, counts["初步过"], counts["待复测"], total, "ov-stack"))
+        stat_items = (
+            ("已过", counts["已过"], "var(--ok-bar)"),
+            ("初步过", counts["初步过"], "var(--prelim-bar)"),
+            ("待复测", counts["待复测"], "var(--err-bar)"),
+            ("未测", counts["未测"], "#cbd5e1"),
+        )
+        out.append('<div class="ov-stats">' + "".join(
+            f'<div class="ov-stat"><span class="ov-stat-v">{val}</span>'
+            f'<span class="ov-stat-k"><i style="background:{color}"></i>{label}</span></div>'
+            for label, val, color in stat_items
+        ) + '</div>')
+    elif m["all_points"] == 0:
+        out.append('<div class="ov-empty">尚未导入考点</div>')
+    elif not m["valid"]:
+        out.append(f'<div class="ov-empty">当前无有效考点（{m["all_points"]} 个已停用/已拆分）</div>')
+    else:
+        out.append(f'<div class="ov-empty">当前无考内考点（另有 {m["excluded"]} 个考点已标为不考/了解）</div>')
+    out.append('</div>')
+
+    priority = m["priority"]
     if priority:
-        out.append('<div class="ov-sec"><div class="ov-h">待优先回炉</div>')
-        for pd, d in priority[:5]:
+        out.append(f'<div class="ov-sec"><div class="ov-h"><span>待优先回炉</span>'
+                   f'<span class="ov-h-cnt">{len(priority)}</span></div><div class="ov-list">')
+        for pd, d in priority[:6]:
             label = " ".join(f"{pd['code']} {pd['name']}".split()) if pd["code"] else " ".join(pd["name"].split())
             badge_cls = "is-retest" if d["state"] == "待复测" else "is-prelim"
+            causes = "".join(f'<span class="ov-cause">{esc(c)}</span>' for c in d["active_causes"])
             out.append(f'<div class="ov-item"><span class="ov-name">{esc(label)}</span>'
-                       f'<span class="ov-badge {badge_cls}">{esc(d["state"])}</span></div>')
+                       f'<span class="ov-tags">{causes}<span class="ov-badge {badge_cls}">{esc(d["state"])}</span></span></div>')
+        out.append('</div>')
+        if len(priority) > 6:
+            out.append(f'<div class="ov-more">另有 {len(priority) - 6} 项待回炉，详见 考点.md</div>')
         out.append('</div>')
 
+    chapters = m["chapters"]
     if chapters:
-        out.append('<div class="ov-sec"><div class="ov-h">分章进度</div>')
-        for ch in chapters.values():
+        out.append('<div class="ov-sec"><div class="ov-h"><span>分章进度</span></div><div class="ov-chs">')
+        for ch in chapters:
             if ch["total"]:
                 retest = f'<span class="ov-retest">{ch["retest"]} 待复测</span>' if ch["retest"] else ""
-                num = f'{ch["passed"]}/{ch["total"]}{retest}'
+                meta = f'<span>{ch["passed"]}/{ch["total"]}</span>{retest}'
+                bar = _stacked_bar_html(ch["passed"], ch["prelim"], ch["retest"], ch["total"], "ov-mini-stack")
             else:
-                num = f'0/0（{ch["excluded"]} 非考内）'
-            out.append(f'<div class="ov-chapter"><span class="ov-ch-name">{esc(ch["chapter"])}</span>'
-                       f'<span class="ov-ch-num">{num}</span></div>')
-        out.append('</div>')
-
-    if course["plan_md"].strip():
-        out.append('<div class="ov-sec"><div class="ov-h">复习计划</div>'
-                   f'<div class="ov-plan rich">{rich(course["plan_md"])}</div></div>')
-
-    clues = [clue_view(r) for r in conn.execute("SELECT * FROM clues WHERE resolved = 0 ORDER BY id")]
-    if clues:
-        out.append('<div class="ov-sec"><div class="ov-h">待处理线索</div><ul class="ov-clues">')
-        for c in clues:
-            ch_txt = f'<span class="ov-clue-ch">[{esc(c["chapter"])}]</span> ' if c["chapter"].strip() else ""
-            src_txt = f'<span class="ov-clue-src">（来源：{esc(c["source"])}）</span>' if c["source"].strip() else ""
-            out.append(f'<li>{ch_txt}{esc(c["content"])}{src_txt}</li>')
-        out.append('</ul></div>')
+                meta = f'<span>0/0（{ch["excluded"]} 非考内）</span>'
+                bar = ""
+            out.append(f'<div class="ov-ch"><div class="ov-ch-top"><span class="ov-ch-name">{esc(ch["chapter"])}</span>'
+                       f'<span class="ov-ch-meta">{meta}</span></div>{bar}</div>')
+        out.append('</div></div>')
 
     out.append('</div>')
     return "".join(out)
 
 
+MODE_CLASS = {"评阅": "mode-review", "试卷": "mode-paper", "错题本": "mode-mistakes", "待开练": "mode-idle"}
+
+
+def mode_badge_html(mode):
+    cls = MODE_CLASS.get(mode, "mode-idle")
+    return f'<span id="mode-pill" class="mode-pill {cls}">{esc(mode)}</span>'
+
+
 def controls_html(mode):
-    opts = '<option value="">全部小问</option>' + "".join(
-        f'<option value="{esc(tok)}">{esc(label)}</option>' for tok, label in FILTER_OPTIONS)
-    sel = f'<select id="filter-select">{opts}</select>'
     if mode == "评阅":
-        return '<button id="switcher" type="button">查看试卷</button>' + sel
-    if mode == "错题本":
-        return sel
+        return '<button id="switcher" type="button">查看试卷</button>'
     return ""
 
 
-def fill_template(title, heading, time_text, mode, controls, nav, content, overview=""):
+FILTER_VERDICT_SPEC = (
+    ("有错", "fc-err", "var(--err-bar)"),
+    ("粗心", "fc-slip", "var(--slip-bar)"),
+    ("非独立", "fc-dep", "var(--prelim-bar)"),
+    ("全对", "fc-ok", "var(--ok-bar)"),
+    ("未做", "fc-skip", "#94a3b8"),
+    ("废题", "fc-void", "#8b5cf6"),
+)
+
+
+def render_filter_bar(part_tokens_list, label="本轮诊断"):
+    total = len(part_tokens_list)
+    if not total:
+        return ""
+    verdict_btns, cause_btns = [], []
+    for res, cls, dot_color in FILTER_VERDICT_SPEC:
+        tok = f"r:{res}"
+        cnt = sum(1 for toks in part_tokens_list if tok in toks)
+        if cnt:
+            verdict_btns.append(
+                f'<button type="button" class="f-chip {cls}" data-filter="{esc(tok)}" aria-pressed="false">'
+                f'<span class="f-dot" style="background:{dot_color}"></span>{esc(res)}'
+                f'<span class="f-cnt">{cnt}</span></button>'
+            )
+    for cause in CAUSES:
+        tok = f"c:{cause}"
+        cnt = sum(1 for toks in part_tokens_list if tok in toks)
+        if cnt:
+            cause_btns.append(
+                f'<button type="button" class="f-chip fc-cause" data-filter="{esc(tok)}" aria-pressed="false">'
+                f'{esc(cause)}<span class="f-cnt">{cnt}</span></button>'
+            )
+    sep = '<span class="fb-sep" aria-hidden="true"></span>' if (verdict_btns and cause_btns) else ""
+    all_btn = (f'<button type="button" class="f-chip is-active" data-filter="" aria-pressed="true">'
+               f'全部<span class="f-cnt">{total}</span></button>')
+    return (f'<div id="filter-bar" class="filter-bar" role="toolbar" aria-label="按判定或错因筛选">'
+            f'<span class="fb-title">{esc(label)}</span>{all_btn}'
+            f'{"".join(verdict_btns)}{sep}{"".join(cause_btns)}</div>')
+
+
+def fill_template(title, heading, time_text, mode, controls, nav, content, overview="", overview_btn="", toolbar=""):
     try:
         tpl = TEMPLATE_PATH.read_text(encoding="utf-8")
         katex = KATEX_PATH.read_text(encoding="utf-8")
     except OSError as exc:
         raise ValueError(f"无法读取页面模板或 KaTeX：{exc}")
-    reps = {"@@title@@": esc(title), "@@heading@@": esc(heading), "@@time@@": esc(time_text), "@@mode@@": esc(mode),
-            "@@controls@@": controls, "@@nav@@": nav, "@@overview@@": overview,
-            "@@math@@": "<script>" + katex + "</script>", "@@content@@": content}
-    return re.sub(r"@@(title|heading|time|mode|controls|nav|overview|math|content)@@",
+    reps = {
+        "@@title@@": esc(title),
+        "@@heading@@": esc(heading),
+        "@@time@@": esc(time_text),
+        "@@mode@@": mode_badge_html(mode),
+        "@@controls@@": controls,
+        "@@ov_btn@@": overview_btn or _ov_btn_html(0, 0),
+        "@@nav@@": nav,
+        "@@toolbar@@": toolbar,
+        "@@overview@@": overview,
+        "@@math@@": "<script>" + katex + "</script>",
+        "@@content@@": content,
+    }
+    return re.sub(r"@@(title|heading|time|mode|controls|ov_btn|nav|toolbar|overview|math|content)@@",
                   lambda m: reps[m.group(0)], tpl)
 
 
@@ -521,6 +679,13 @@ def order_part_rows(part, rows):
 
 ASSESSMENT_SEVERITY = (("有错", "is-err"), ("粗心", "is-slip"), ("非独立", "is-dep"),
                        ("废题", "is-void"), ("未做", "is-skip"), ("全对", "is-ok"))
+SEVERITY_DOT = {"is-err": "dot-err", "is-slip": "dot-slip", "is-dep": "dot-dep",
+                "is-void": "dot-void", "is-skip": "dot-skip", "is-ok": "dot-ok"}
+
+
+def _rows_severity(rows):
+    results = {r["result"] for r in rows}
+    return next((cls for res, cls in ASSESSMENT_SEVERITY if res in results), "is-ok")
 
 
 def render_assessment(paths, pmap, part, rows):
@@ -530,8 +695,7 @@ def render_assessment(paths, pmap, part, rows):
         tags = "".join(f'<span class="cause-tag">错因：{esc(c)}</span>' for c in r["causes"])
         verdicts.append(f'<span class="verdict {R_CLASS[r["result"]]}"><span class="v-point">{esc(name)}</span>'
                         f'<span class="badge">{esc(r["result"])}</span>{tags}</span>')
-    results = {r["result"] for r in rows}
-    severity = next((cls for res, cls in ASSESSMENT_SEVERITY if res in results), "is-ok")
+    severity = _rows_severity(rows)
     sample = rows[0]
     refs_html = ""
     if not sample["answer_text"].strip() and sample["answer_refs"]:
@@ -541,45 +705,53 @@ def render_assessment(paths, pmap, part, rows):
     eff_answer = corr.get("answer", part.get("answer", ""))
     eff_rubric = corr.get("rubric", part.get("rubric", ""))
     erratum = f'<div class="erratum">勘误：{esc(corr["erratum"])}</div>' if corr.get("erratum") else ""
-    rubric_html = f'<div class="rich"><p><strong>采分点：</strong></p>{rich(eff_rubric)}</div>' if eff_rubric.strip() else ""
-    return (f'<div class="assessment {severity}"><div class="verdicts">' + "".join(verdicts)
+    rubric_html = (f'<div class="rubric-box"><span class="rubric-label">采分点</span>'
+                   f'<div class="rich">{rich(eff_rubric)}</div></div>') if eff_rubric.strip() else ""
+    return (f'<div class="assessment {severity}"><div class="assess-head">' + "".join(verdicts)
             + '</div><div class="pair">'
-            f'<div><small>你的作答</small><div class="rich">{rich(sample["answer_text"])}</div>{refs_html}</div>'
-            f'<div><small>标准答案</small>{erratum}<div class="rich">{rich_fold_answer(eff_answer)}</div>{rubric_html}</div>'
+            f'<div class="pair-col"><div class="col-label">你的作答</div>'
+            f'<div class="rich">{rich(sample["answer_text"])}</div>{refs_html}</div>'
+            f'<div class="pair-col"><div class="col-label">标准答案</div>{erratum}'
+            f'<div class="rich">{rich(eff_answer)}</div>{rubric_html}</div>'
             '</div>'
-            f'<div class="analysis"><small>解析</small><div class="rich">{rich(sample["analysis_md"])}</div></div>'
+            f'<div class="analysis"><div class="analysis-inner"><div class="col-label">解析</div>'
+            f'<div class="rich">{rich(sample["analysis_md"])}</div></div></div>'
             '</div>')
 
 
-def render_article(paths, pmap, q, qid, h2_text, rows_by_part=None, sid_prefix="", start_part=1):
+def render_article(paths, pmap, q, qid, h2_text, rows_by_part=None, sid_prefix="", start_part=1, token_sink=None):
     parts_html, sub_nav = [], []
     for pi, part in enumerate(q.get("parts", []), start_part):
         sid = f"p-{sid_prefix}{part['key']}"
-        attrs, assessment = "", ""
+        attrs, assessment, dot = "", "", ""
         if rows_by_part is not None:
             rows = order_part_rows(part, rows_by_part.get(part["key"], []))
             tokens = []
             for r in rows:
                 tokens.append(f"r:{r['result']}")
                 tokens.extend(f"c:{c}" for c in r["causes"])
-            attrs = f' data-filters="{esc(" ".join(dict.fromkeys(tokens)))}"'
+            uniq = list(dict.fromkeys(tokens))
+            if token_sink is not None:
+                token_sink.append(set(uniq))
+            attrs = f' data-filters="{esc(" ".join(uniq))}"'
             assessment = render_assessment(paths, pmap, part, rows)
+            dot = f'<span class="nav-dot {SEVERITY_DOT[_rows_severity(rows)]}" aria-hidden="true"></span>'
         parts_html.append(
             f'<section class="part" id="{esc(sid)}"{attrs}><b>({pi})</b><div class="part-body">'
             f'<div class="rich">{rich(part.get("prompt", ""))}</div>{assessment}</div></section>')
-        sub_nav.append(f'<a class="sub" href="#{esc(sid)}">({pi})</a>')
+        sub_nav.append(f'<a class="sub" href="#{esc(urllib.parse.quote(sid, safe=""))}"><span>({pi})</span>{dot}</a>')
     figs = "".join(figure_button(paths, img, f"题图 {k + 1}") for k, img in enumerate(q.get("images", [])))
     art = (f'<article id="{esc(qid)}"><h2>{esc(h2_text)}</h2>'
            f'<div class="rich">{rich(q.get("stem", ""))}</div>{figs}{"".join(parts_html)}</article>')
     return art, sub_nav
 
 
-def _render_round_articles(paths, pmap, paper, rows_by_part=None, sid_prefix=""):
+def _render_round_articles(paths, pmap, paper, rows_by_part=None, sid_prefix="", token_sink=None):
     articles, nav = [], []
     for qi, q in enumerate(paper.get("questions", []), 1):
         qid = f"q{qi}"
         h2 = f"第 {qi} 题" + (f"：{q['title']}" if q.get("title") else "")
-        art, subs = render_article(paths, pmap, q, qid, h2, rows_by_part, sid_prefix)
+        art, subs = render_article(paths, pmap, q, qid, h2, rows_by_part, sid_prefix, token_sink=token_sink)
         articles.append(art)
         nav.append(f'<a href="#{qid}">第 {qi} 题</a>' + "".join(subs))
     return "".join(articles), "".join(nav)
@@ -589,21 +761,28 @@ def render_round_page(conn, paths, row, review=False):
     course = course_dict(conn)
     paper = json.loads(row["paper_json"])
     rows_by_part = load_round_rows(conn, row["id"]) if review else None
-    content, nav = _render_round_articles(paths, points_map(conn), paper, rows_by_part)
+    token_sink = [] if review else None
+    content, nav = _render_round_articles(paths, points_map(conn), paper, rows_by_part, token_sink=token_sink)
     mode = "评阅" if review else "试卷"
     ts = row["graded_at"] or row["published_at"] if review else row["published_at"]
+    metrics = _overview_metrics(conn)
+    toolbar = render_filter_bar(token_sink, "本轮诊断") if review else ""
     return fill_template(f"{course['name']} · 第 {row['id']} 轮",
                          f"{course['name']}　第 {row['id']} 轮：{row['title']}",
                          fmt_time(ts), mode, controls_html(mode), nav, content,
-                         overview=render_overview_html(conn))
+                         overview=render_overview_html(conn, metrics),
+                         overview_btn=render_overview_button(conn, metrics),
+                         toolbar=toolbar)
 
 
 def render_root_html(conn, paths):
     course = course_dict(conn)
     root = pick_root_round(conn)
     if root is None:
+        metrics = _overview_metrics(conn)
         return fill_template(f"{course['name']} · 待开练", f"{course['name']}　待开练", "", "待开练", "", "",
-                             EMPTY_ROOT_HTML, overview=render_overview_html(conn))
+                             EMPTY_ROOT_HTML, overview=render_overview_html(conn, metrics),
+                             overview_btn=render_overview_button(conn, metrics))
     return render_round_page(conn, paths, root, review=root["state"] != "待批改")
 
 
@@ -619,17 +798,19 @@ def render_round_html(conn, paths, rid):
 def render_mistakes_html(conn, paths, items):
     course = course_dict(conn)
     pmap = points_map(conn)
-    articles, nav = [], []
+    articles, nav, token_sink = [], [], []
     for k, it in enumerate(items, 1):
         r, q, part, rows = it["round"], it["question"], it["part"], it["rows"]
         qid = f"m{k}"
-        h2 = f"第 {r['id']} 轮 · 第 {it['qi']} 题" + (f"：{q['title']}" if q.get("title") else "") + f" · 小问 {part['key']}"
+        h2 = f"第 {r['id']} 轮 · 第 {it['qi']} 题" + (f"：{q['title']}" if q.get("title") else "")
         art, subs = render_article(paths, pmap, {"stem": q.get("stem", ""), "images": q.get("images", []), "parts": [part]},
-                                   qid, h2, {part["key"]: rows}, sid_prefix=f"{qid}-",
-                                   start_part=it["part_index"])
+                                   qid, h2, {part["key"]: rows}, f"m{k}-", start_part=it["part_index"], token_sink=token_sink)
         articles.append(art)
-        nav.append(f'<a href="#{qid}">错题 {k}</a>' + "".join(subs))
-    content = "".join(articles) or '<div class="empty-state"><h2>暂无错题</h2><p>当前没有仍未消除的错题。</p></div>'
-    return fill_template(f"{course['name']} · 错题汇总", f"{course['name']}　错题汇总", fmt_time(now_utc()),
-                         "错题本", controls_html("错题本"), "".join(nav), content,
-                         overview=render_overview_html(conn))
+        nav.append(f'<a href="#{qid}">第 {r["id"]} 轮 · 题 {it["qi"]}</a>' + "".join(subs))
+    body = "".join(articles) or '<div class="empty-state"><h2>暂无错题</h2><p>当前没有未消缺口或活跃粗心的错题。</p></div>'
+    metrics = _overview_metrics(conn)
+    return fill_template(f"{course['name']} · 错题本", f"{course['name']}　错题本", fmt_time(now_utc()),
+                         "错题本", controls_html("错题本"), "".join(nav), body,
+                         overview=render_overview_html(conn, metrics),
+                         overview_btn=render_overview_button(conn, metrics),
+                         toolbar=render_filter_bar(token_sink, "错题筛选"))

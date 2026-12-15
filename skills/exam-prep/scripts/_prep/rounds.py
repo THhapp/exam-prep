@@ -1,8 +1,8 @@
-"""exam-prep v0.3 模块化引擎·轮次卷面、发布与批改命令。"""
+"""exam-prep v0.4 模块化引擎·轮次卷面、发布与批改命令。"""
 import json
 
 from .render import _write_or_raise, render_root_html, render_round_html, write_page
-from .reports import sync_points_md
+from .reports import sync_outline_md, sync_points_md
 from .store import (
     ABILITY,
     CAUSES,
@@ -14,6 +14,7 @@ from .store import (
     as_choice,
     as_text,
     cleanup_unreferenced_assets,
+    course_dict,
     db_session,
     load_round_rows,
     now_utc,
@@ -598,21 +599,26 @@ def cmd_round_grade(args):
                 root_updated = True
             except (OSError, ValueError) as exc:
                 page_failures.append(f"练习.html：{exc}")
-        md_failure = None
+        md_failures = []
         try:
             sync_points_md(conn, paths)
         except (OSError, ValueError) as exc:
-            md_failure = str(exc)
-        if page_failures or md_failure:
+            md_failures.append(("考点.md", str(exc)))
+        if course_dict(conn)["roadmap"] or paths["outline_md"].exists():
+            try:
+                sync_outline_md(conn, paths)
+            except (OSError, ValueError) as exc:
+                md_failures.append(("备考纲要.md", str(exc)))
+        if page_failures or md_failures:
             page_detail = "；".join(page_failures)
-            if page_failures and md_failure:
-                all_detail = f"{page_detail}；考点.md：{md_failure}"
-                raise PageError(f"{action} 数据库已提交，但页面与 考点.md 写入失败（{all_detail}）；"
+            md_detail = "；".join(f"{name}：{msg}" for name, msg in md_failures)
+            if page_failures and md_failures:
+                raise PageError(f"{action} 数据库已提交，但页面与 Markdown 写入失败（{page_detail}；{md_detail}）；"
                                 f"请解除占用后运行 `prep round show {rid} --html` 与 `prep sync` 重建，不要重复批改")
             if page_failures:
                 raise PageError(f"{action} 数据库已提交，但页面写入失败（{page_detail}）；"
                                 f"请解除占用后运行 `prep round show {rid} --html` 重建页面，不要重复批改")
-            raise PageError(f"{action} 数据库已提交（页面已更新），但 考点.md 同步失败（{md_failure}）；"
+            raise PageError(f"{action} 数据库已提交（页面已更新），但 Markdown 同步失败（{md_detail}）；"
                             "请解除占用后运行 `prep sync` 重建派生文件，不要重复批改")
     print(json.dumps({"round_id": rid, "state": "已批改", "graded_parts": graded_parts,
                       "view_page": f"_agent/prep/views/r{rid}.html", "root_updated": root_updated,

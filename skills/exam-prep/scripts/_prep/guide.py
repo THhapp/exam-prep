@@ -1,4 +1,4 @@
-"""exam-prep v0.3 模块化引擎·内置可端到端串行样例 guide（仅依赖标准库）。"""
+"""exam-prep v0.4 模块化引擎·内置可端到端串行样例 guide（仅依赖标准库）。"""
 import json
 
 GUIDE_POINTS = [
@@ -51,7 +51,10 @@ GUIDE_COURSE_SET = {
     "name": "通用力学与运动学复习",
     "exam_date": "2026-12-30",
     "exam_notes": "闭卷笔试，覆盖受力分析、牛顿运动定律与匀变速直线运动。",
-    "plan_md": "第1周：受力分析与牛顿第二定律；第2周：匀变速直线运动与综合题。",
+    "roadmap": [
+        {"chapter": "第1章 力学基础", "title": "斜面受力与匀变速运动",
+         "point_ids": [1, 2], "focus": "受力列式与运动学计算"},
+    ],
     "preferences": ["每次练习 3 个小问", "先讲评错因再出下一轮"],
 }
 GUIDE_CLUE_ADD = [
@@ -83,14 +86,19 @@ GUIDE_COMMANDS = {
                  "round show [<id>] --html", "round delete <id>"],
     "grade": ["round grade <id> (--file <path> | --stdin)", "round show <id> [--for-grade] [--json]",
               "round show --html", "round show <id> --html", "status [--chapter <c>] [--json]",
-              "export points [--out <path>]", "export plan [--out <path>]",
+              "export points [--out <path>]", "export outline [--out <path>]",
               "export feedback --round <id> [--out <path>]", "export mistakes [--all] [--html | --out <path>]",
               "sync [--all-views]"],
 }
 GUIDE_FIELDS = {
     "init": {
-        "course set": (["name", "exam_date", "exam_notes", "plan_md", "preferences"], [],
-                       "仅更新显式字段；exam_date 为 YYYY-MM-DD 或 null；preferences 为短句字符串数组，≤8 条、单条 ≤60 字，整组替换"),
+        "course set": (["name", "exam_date", "exam_notes", "roadmap", "preferences"], [],
+                       "仅更新显式字段；exam_date 为 YYYY-MM-DD 或 null；"
+                       "roadmap 为对象数组，每项字段 chapter/title/point_ids/focus"
+                       "（title 与非空 point_ids 必填，需为有效考内点 ID，整组替换，传 [] 清空；"
+                       "同一轮 point_ids 不得重复（支持整数或 p 前缀）；仅接受有效考内点；"
+                       "提交后未覆盖考内点以 warnings 提示）；"
+                       "preferences 为短句字符串数组，≤8 条、单条 ≤60 字，整组替换"),
         "point import": (["chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source"],
                          ["chapter", "name"], "scope 默认 考内；weight 默认 2；code/criteria/scope_note/source 默认空串"),
         "point update": (["id", "chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source", "status"],
@@ -150,7 +158,7 @@ def cmd_guide(args):
         print(json.dumps({"phase": phase, "commands": commands, "fields": fields, "examples": examples},
                          ensure_ascii=False))
         return 0
-    print(f"== exam-prep v0.3 guide（{phase}）==")
+    print(f"== exam-prep v0.4 guide（{phase}）==")
     print("合法命令：")
     for c in commands:
         print("  prep " + c)

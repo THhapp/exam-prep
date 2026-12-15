@@ -1,4 +1,4 @@
-"""exam-prep v0.3 模块化引擎·进度状态、人读层 Markdown 同步与导出命令。"""
+"""exam-prep v0.4 模块化引擎·进度状态、人读层 Markdown 同步与导出命令。"""
 import contextlib
 import json
 import os
@@ -49,45 +49,57 @@ def _one_line(text):
     return re.sub(r"\s+", " ", re.sub("[\r\n\u2028\u2029]+", " ", "" if text is None else str(text))).strip()
 
 
-_ATX_HEADING = re.compile(r"^(#{1,6})(\s+.*)$")
+def _md_cell(text):
+    """表格单元格转义：单行化并先转义反斜杠再把 | 转义为 \\|，避免破坏 Markdown 表格结构。"""
+    return _one_line(text).replace("\\", "\\\\").replace("|", "\\|")
+
+
+_ATX_HEADING = re.compile(r"^( {0,3})(#{1,6})([ \t]+.*)$")
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
 def _shift_headings(md, delta=2):
     """将 Markdown 中的 ATX 标题整体降级 delta 级（上限 ######），跳过 fenced code block。"""
     out, fence = [], None
     for line in str(md).splitlines():
-        stripped = line.lstrip()
         if fence is not None:
             out.append(line)
-            if stripped.startswith(fence):
+            char, length = fence
+            if re.match(r"^ {0,3}" + re.escape(char) + "{" + str(length) + r",}\s*$", line):
                 fence = None
             continue
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            fence = stripped[:3]
+        m_open = _FENCE_OPEN.match(line)
+        if m_open:
+            run = m_open.group(1)
+            fence = (run[0], len(run))
             out.append(line)
             continue
         m = _ATX_HEADING.match(line)
         if m:
-            level = min(len(m.group(1)) + delta, 6)
-            line = "#" * level + m.group(2)
+            level = min(len(m.group(2)) + delta, 6)
+            line = m.group(1) + "#" * level + m.group(3)
         out.append(line)
     return "\n".join(out)
 
 
-def _md_point_label(pd):
-    code = _one_line(pd["code"])
-    name = _one_line(pd["name"])
-    return f"{code} {name}" if code else name
+def _point_state_label(d):
+    if d["state"] == "已过":
+        return "✅ 已过"
+    notes = list(d["active_causes"]) + list(d["preliminary_reasons"])
+    return f"{d['state']}（{'、'.join(notes)}）" if notes else d["state"]
 
 
 def render_points_md(conn):
-    """生成 <课程_dir>/考点.md 文本：无宽表、Obsidian 友好清单。"""
+    """生成 <课程_dir>/考点.md 文本：分章 4 列表（不含 criteria）。"""
     course = course_dict(conn)
     derived = derive_all(conn)
     lines = [f"# {_one_line(course['name'])} · 考点", ""]
     valid = [(pd, d) for pd, d in derived.values() if pd["status"] == "有效"]
     if not valid:
-        lines.append("（当前库内尚无有效考点，请先运行 `prep point import` 导入考点；导入后本文件会自动更新。）")
+        if not derived:
+            lines.append("（当前库内尚无有效考点，请先运行 `prep point import` 导入考点；导入后本文件会自动更新。）")
+        else:
+            lines.append(f"（当前库内无有效考点；共有 {len(derived)} 个已停用或已拆分考点。）")
         return "\n".join(lines) + "\n"
     in_scope_all = [(pd, d) for pd, d in valid if pd["scope"] == "考内"]
     counts = {"已过": 0, "初步过": 0, "待复测": 0, "未测": 0}
@@ -103,58 +115,125 @@ def render_points_md(conn):
         chapters.setdefault(_one_line(pd["chapter"]), []).append((pd, d))
     for ch, items in chapters.items():
         in_scope = [(pd, d) for pd, d in items if pd["scope"] == "考内"]
+        excluded = [(pd, d) for pd, d in items if pd["scope"] in ("不考", "了解")]
         passed = sum(1 for _, d in in_scope if d["state"] == "已过")
         lines += [f"## {ch}（已过 {passed} / 考内 {len(in_scope)}）", ""]
-        for pd, d in in_scope:
-            label = _md_point_label(pd)
-            if d["state"] == "已过":
-                lines.append(f"- [x] **{label}** · 已过 · 权重 {pd['weight']}")
-            else:
-                notes = []
-                if d["active_causes"]:
-                    notes.append("错因：" + "、".join(d["active_causes"]))
-                if d["preliminary_reasons"]:
-                    notes.append("、".join(d["preliminary_reasons"]))
-                note = f"（{'；'.join(notes)}）" if notes else ""
-                tail = "· 权重" if note else " · 权重"
-                lines.append(f"- [ ] **{label}** · {d['state']}{note}{tail} {pd['weight']}")
-            criteria = _one_line(pd["criteria"])
-            if criteria:
-                lines.append(f"  > {criteria}")
-        for pd, d in items:
-            if pd["scope"] in ("不考", "了解"):
-                label = _md_point_label(pd)
-                scope_note = _one_line(pd["scope_note"])
-                note = f"（{scope_note}）" if scope_note else ""
-                lines.append(f"- [ ] ~~**{label}**~~ · {pd['scope']}{note}")
-        lines.append("")
+        if in_scope:
+            lines += ["| 编号 | 考点 | 状态 | 权重 |", "| --- | --- | --- | --- |"]
+            for pd, d in in_scope:
+                code = _md_cell(pd["code"]) or "—"
+                name = _md_cell(pd["name"])
+                state = _md_cell(_point_state_label(d))
+                lines.append(f"| {code} | {name} | {state} | {pd['weight']} |")
+            lines.append("")
+        if excluded:
+            lines += ["**非考内条目**", "",
+                      "| 编号 | 考点 | 范围 | 说明 |",
+                      "| --- | --- | --- | --- |"]
+            for pd, d in excluded:
+                code = _md_cell(pd["code"]) or "—"
+                name = f"~~{_md_cell(pd['name']).replace('~', '\\~')}~~"
+                scope = _md_cell(pd["scope"])
+                note = _md_cell(pd["scope_note"]) or "—"
+                lines.append(f"| {code} | {name} | {scope} | {note} |")
+            lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_plan_md(conn):
-    """生成 <课程_dir>/计划.md 文本。"""
+def enrich_roadmap(conn, derived=None):
+    """为 course roadmap 每项附加序号、短标签与当前进度。"""
+    derived = derived if derived is not None else derive_all(conn)
+    roadmap = course_dict(conn)["roadmap"]
+    out = []
+    for idx, item in enumerate(roadmap, 1):
+        total = passed = preliminary = retest = untested = 0
+        labels = []
+        for pid in item.get("point_ids", []):
+            entry = derived.get(pid)
+            if entry is None:
+                continue
+            pd, d = entry
+            if pd["status"] != "有效" or pd["scope"] != "考内":
+                continue
+            total += 1
+            state = d["state"]
+            if state == "已过":
+                passed += 1
+            elif state == "初步过":
+                preliminary += 1
+            elif state == "待复测":
+                retest += 1
+            elif state == "未测":
+                untested += 1
+            code = (pd["code"] or "").strip()
+            labels.append(code if code else pd["name"])
+        out.append({
+            "index": idx,
+            "label": f"R{idx}",
+            "chapter": item.get("chapter", ""),
+            "title": item.get("title", ""),
+            "point_ids": list(item.get("point_ids", [])),
+            "point_labels": labels,
+            "focus": item.get("focus", ""),
+            "progress": {"passed": passed, "preliminary": preliminary, "retest": retest,
+                         "untested": untested, "total": total},
+        })
+    return out
+
+
+def _roadmap_cleared(item):
+    progress = item["progress"]
+    return progress["total"] > 0 and progress["passed"] == progress["total"]
+
+
+def _roadmap_progress_text(progress):
+    total, passed = progress["total"], progress["passed"]
+    if total > 0 and passed == total:
+        return f"✅ {passed}/{total} 已过"
+    parts = []
+    if progress["retest"]:
+        parts.append(f"{progress['retest']} 待复测")
+    if progress["preliminary"]:
+        parts.append(f"{progress['preliminary']} 初步过")
+    if parts:
+        return f"{passed}/{total}（{' · '.join(parts)}）"
+    if total > 0 and progress["untested"] == total:
+        return f"0/{total} 未测"
+    return f"{passed}/{total}"
+
+
+def render_outline_md(conn):
+    """生成 <课程_dir>/备考纲要.md 文本：考情口径、轮次预安排表与待补疑点表。"""
     course = course_dict(conn)
     clues = [clue_view(r) for r in conn.execute("SELECT * FROM clues WHERE resolved = 0 ORDER BY id")]
-    lines = [f"# {_one_line(course['name'])} · 计划与考情"]
+    lines = [f"# {_one_line(course['name'])} · 备考纲要"]
     if course.get("exam_date"):
         lines += ["", f"> 目标考试日：{course['exam_date']}"]
     lines.append("")
-    if course["plan_md"].strip():
-        lines += ["## 复习计划", "", _shift_headings(course["plan_md"].strip(), 2), ""]
     if course["exam_notes"].strip():
         lines += ["## 考情与口径", "", _shift_headings(course["exam_notes"].strip(), 2), ""]
-    if course["preferences"]:
-        lines += ["## 练习偏好", ""]
-        lines += [f"- {_one_line(pref)}" for pref in course["preferences"]]
+    roadmap = enrich_roadmap(conn) if course["roadmap"] else []
+    if roadmap:
+        lines += ["## 轮次预安排", "",
+                  "| 序 | 章节 | 轮次主题 | 目标考点 | 题型侧重 | 当前进度 |",
+                  "| --- | --- | --- | --- | --- | --- |"]
+        for item in roadmap:
+            chapter = _md_cell(item["chapter"]) or "—"
+            title = _md_cell(item["title"])
+            targets = "、".join(_md_cell(lb) for lb in item["point_labels"])
+            focus = _md_cell(item["focus"]) or "—"
+            progress = _roadmap_progress_text(item["progress"])
+            lines.append(f"| {item['label']} | {chapter} | {title} | {targets} | {focus} | {progress} |")
         lines.append("")
     if clues:
-        lines += ["## 待处理线索", ""]
+        lines += ["## 待补疑点", "",
+                  "| 章节 | 疑点 | 来源 |",
+                  "| --- | --- | --- |"]
         for c in clues:
-            chapter = _one_line(c["chapter"])
-            prefix = f"[{chapter}] " if chapter else ""
-            source = _one_line(c["source"])
-            suffix = f"（来源：{source}）" if source else ""
-            lines.append(f"- {prefix}{_one_line(c['content'])}{suffix}")
+            chapter = _md_cell(c["chapter"]) or "—"
+            content = _md_cell(c["content"])
+            source = _md_cell(c["source"]) or "—"
+            lines.append(f"| {chapter} | {content} | {source} |")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -163,15 +242,14 @@ def sync_points_md(conn, paths):
     write_text_atomic(paths["points_md"], render_points_md(conn))
 
 
-def sync_plan_md(conn, paths):
+def sync_outline_md(conn, paths):
     course = course_dict(conn)
-    clues = [clue_view(r) for r in conn.execute("SELECT * FROM clues WHERE resolved = 0 ORDER BY id")]
-    has_content = bool(course["plan_md"].strip() or course["exam_notes"].strip()
-                       or course["preferences"] or clues)
-    target = paths["plan_md"]
+    clues = conn.execute("SELECT 1 FROM clues WHERE resolved = 0 LIMIT 1").fetchone()
+    has_content = bool(course["exam_notes"].strip() or course["roadmap"] or clues)
+    target = paths["outline_md"]
     if not has_content and not Path(target).exists():
         return False
-    write_text_atomic(target, render_plan_md(conn))
+    write_text_atomic(target, render_outline_md(conn))
     return True
 
 
@@ -182,7 +260,7 @@ def refresh_root_if_exists(conn, paths):
     return True
 
 
-def post_commit_sync(conn, paths, action, committed_summary, *, points=False, plan=False, root=True,
+def post_commit_sync(conn, paths, action, committed_summary, *, points=False, outline=False, root=True,
                      no_retry_hint="不要重复提交"):
     """数据库提交后的派生文件同步：各目标独立尝试，任一失败不阻断其余；全部尝试后统一抛出 PageError。"""
     failures = []
@@ -191,11 +269,11 @@ def post_commit_sync(conn, paths, action, committed_summary, *, points=False, pl
             sync_points_md(conn, paths)
         except (OSError, ValueError) as exc:
             failures.append(("考点.md", str(exc)))
-    if plan:
+    if outline:
         try:
-            sync_plan_md(conn, paths)
+            sync_outline_md(conn, paths)
         except (OSError, ValueError) as exc:
-            failures.append(("计划.md", str(exc)))
+            failures.append(("备考纲要.md", str(exc)))
     if root:
         try:
             refresh_root_if_exists(conn, paths)
@@ -208,14 +286,14 @@ def post_commit_sync(conn, paths, action, committed_summary, *, points=False, pl
 
 
 def cmd_sync(args):
-    """只读 DB，按库内状态重建全部派生文件：考点.md / 计划.md / 根页，可选全部历史视图与错题本。"""
+    """只读 DB，按库内状态重建全部派生文件：考点.md / 备考纲要.md / 根页，可选全部已批改历史视图。"""
     with db_session(args.dir) as (conn, paths):
         has_valid = conn.execute("SELECT 1 FROM points WHERE status = '有效' LIMIT 1").fetchone() is not None
         points_synced = False
         if has_valid or Path(paths["points_md"]).exists():
             sync_points_md(conn, paths)
             points_synced = True
-        plan_synced = sync_plan_md(conn, paths)
+        outline_synced = sync_outline_md(conn, paths)
         write_page(paths["root_page"], render_root_html(conn, paths))
         rebuilt_views = []
         if getattr(args, "all_views", False):
@@ -223,11 +301,7 @@ def cmd_sync(args):
                 rid = row["id"]
                 write_page(paths["views"] / f"r{rid}.html", render_round_html(conn, paths, rid))
                 rebuilt_views.append(rid)
-            mistakes_path = paths["views"] / "mistakes.html"
-            if mistakes_path.exists():
-                items = collect_mistakes(conn, include_all=False)
-                write_page(mistakes_path, render_mistakes_html(conn, paths, items))
-    print(json.dumps({"root_page": "练习.html", "points_md": points_synced, "plan_md": plan_synced,
+    print(json.dumps({"root_page": "练习.html", "points_md": points_synced, "outline_md": outline_synced,
                       "views": rebuilt_views}, ensure_ascii=False))
     return 0
 
@@ -243,6 +317,16 @@ def cmd_status(args):
     conn, paths = open_db(args.dir)
     course = course_dict(conn)
     derived = derive_all(conn)
+    all_roadmap = enrich_roadmap(conn, derived)
+    if args.chapter is not None:
+        enriched_roadmap = [
+            item for item in all_roadmap
+            if item["chapter"] == args.chapter
+            or any(pid in derived and derived[pid][0]["chapter"] == args.chapter
+                   for pid in item["point_ids"])]
+    else:
+        enriched_roadmap = all_roadmap
+    has_study_plan_file = paths["study_plan_md"].is_file()
     active = conn.execute("SELECT * FROM rounds WHERE state = '待批改' LIMIT 1").fetchone()
     drafts = [round_view(r) for r in conn.execute("SELECT * FROM rounds WHERE state = '草稿' ORDER BY id")]
     clues = [clue_view(r) for r in conn.execute("SELECT * FROM clues WHERE resolved = 0 ORDER BY id")]
@@ -289,7 +373,8 @@ def cmd_status(args):
     passed_points.sort(key=lambda it: it["id"])
     out = {"initialized": True, "reminder": "默认高标准闭卷验收（不主动提议放弃或降难）",
            "course": {"name": course["name"], "exam_date": course["exam_date"], "exam_notes": course["exam_notes"],
-                      "preferences": course["preferences"], "has_plan": bool(course["plan_md"].strip())},
+                      "preferences": course["preferences"], "has_roadmap": bool(all_roadmap)},
+           "roadmap": enriched_roadmap, "has_study_plan_file": has_study_plan_file,
            "coverage": coverage, "queues": buckets, "passed_points": passed_points, "open_clues": clues,
            "active_round": round_view(active) if active is not None else None, "draft_rounds": drafts}
     if args.json:
@@ -318,6 +403,18 @@ def cmd_status(args):
         lines.append(f"  … 另有 {len(clues) - 5} 项（执行 status --json 查看全量）")
     lines.append("活跃轮：" + (f"第 {active['id']} 轮：{active['title']}（待批改）" if active is not None else "无"))
     lines.append("草稿轮：" + ("、".join(f"r{d['id']} {d['title']}" for d in drafts) or "无"))
+    if enriched_roadmap:
+        cleared = sum(1 for item in enriched_roadmap if _roadmap_cleared(item))
+        roadmap_line = f"轮次纲要：共 {len(enriched_roadmap)} 轮（已清 {cleared} 轮）"
+        nxt = next((item for item in enriched_roadmap if not _roadmap_cleared(item)), None)
+        if nxt is not None:
+            prog = nxt["progress"]
+            chapter = nxt["chapter"].strip()
+            head = f"{nxt['label']} {chapter} · {nxt['title']}" if chapter else f"{nxt['label']} {nxt['title']}"
+            roadmap_line += f"；下一未清：{head}（{prog['passed']}/{prog['total']}）"
+        lines.append(roadmap_line)
+    if has_study_plan_file:
+        lines.append("按天计划：复习计划.md（已建立）")
     print("\n".join(lines))
     return 0
 
@@ -364,7 +461,7 @@ def guard_out_path(course_root, out_arg):
         rel_parts = [p.lower() for p in Path(os.path.relpath(norm_target, norm_root)).parts]
         if rel_parts and (
             rel_parts[0] == "raw"
-            or rel_parts in (["练习.html"], ["考点.md"], ["计划.md"])
+            or rel_parts in (["练习.html"], ["考点.md"], ["备考纲要.md"], ["复习计划.md"])
             or (len(rel_parts) >= 3 and rel_parts[:2] == ["_agent", "prep"]
                 and (rel_parts[2] in ("assets", "views") or rel_parts[2].startswith("prep.db")))
         ):
@@ -373,10 +470,10 @@ def guard_out_path(course_root, out_arg):
     root = Path(course_root)
     prep_dir = root / "_agent" / "prep"
     protected_files = [
-        root / "练习.html", root / "考点.md", root / "计划.md",
+        root / "练习.html", root / "考点.md", root / "备考纲要.md", root / "复习计划.md",
         prep_dir / "prep.db", prep_dir / "prep.db-wal", prep_dir / "prep.db-shm", prep_dir / "prep.db-journal",
     ]
-    if target.exists():
+    if not protected_hit and target.exists():
         for p in protected_files:
             if p.exists():
                 try:
@@ -385,6 +482,31 @@ def guard_out_path(course_root, out_arg):
                         break
                 except OSError:
                     pass
+    if not protected_hit and target.exists():
+        try:
+            st = os.stat(target)
+        except OSError:
+            st = None
+        if st is not None and st.st_nlink > 1:
+            t_id = (st.st_dev, st.st_ino)
+            for protected_dir in (root / "raw", prep_dir / "assets", prep_dir / "views"):
+                if protected_hit or not protected_dir.exists():
+                    continue
+                for dirpath, _dirnames, filenames in os.walk(str(protected_dir)):
+                    for fname in filenames:
+                        fp = os.path.join(dirpath, fname)
+                        try:
+                            if os.path.samefile(target, fp):
+                                protected_hit = True
+                                break
+                            fst = os.stat(fp)
+                            if (fst.st_dev, fst.st_ino) == t_id:
+                                protected_hit = True
+                                break
+                        except OSError:
+                            continue
+                    if protected_hit:
+                        break
     cur = target.parent
     while not cur.exists() and cur.parent != cur:
         cur = cur.parent
@@ -410,16 +532,15 @@ def guard_out_path(course_root, out_arg):
                 break
 
     if protected_hit:
-        raise ValueError(f"--out 目标 {out_arg} 指向受保护路径（raw/、练习.html、考点.md、计划.md、"
-                         "prep.db、assets/、views/），已拒绝")
+        raise ValueError(f"--out 目标 {out_arg} 指向受保护路径（raw/、练习.html、考点.md、备考纲要.md、"
+                         "复习计划.md、prep.db、assets/、views/），已拒绝")
     return target.resolve()
 
 
 def output_text(text, out_arg, paths):
     if out_arg:
         target = guard_out_path(paths["root"], out_arg)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        write_text_atomic(target, text)
         print(json.dumps({"out": str(target), "chars": len(text)}, ensure_ascii=False))
     else:
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
@@ -556,8 +677,8 @@ def cmd_export(args):
     conn, paths = open_db(args.dir)
     if kind == "points":
         text = build_points_md(conn)
-    elif kind == "plan":
-        text = course_dict(conn)["plan_md"]
+    elif kind == "outline":
+        text = render_outline_md(conn)
     elif kind == "feedback":
         if not args.round:
             raise ValueError("export feedback 必须提供 --round <id>")
