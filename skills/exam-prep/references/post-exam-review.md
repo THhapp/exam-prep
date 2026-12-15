@@ -5,7 +5,7 @@
 ## 1. 进入取什么
 
 - 复用当次最新的 `prep status --json`（尚未读取时执行）：从 `coverage` 看考内覆盖，从 `queues` 看 `retest / preliminary / untested / passed_with_slip`，从顶层看 `open_clues / active_round`。
-- `prep course show`：`exam_notes`（考试形式、题型、考场规定）与 `preferences`。
+- 从同一回执的 `course` 读取 `exam_notes`（考试形式、题型、考场规定）与 `preferences`；需要原始轮次安排时再取 `prep course show --json`。
 - 需要逐轮证据时：`prep round list --json` 列出全部轮次，再对已批轮执行 `prep round show <id> --for-grade` 读取既有原答、判定、错因与解析。
 - 需要错题汇总时默认用文本 `prep export mistakes --all` 核对（文本不含题图，图表题对照对应轮次历史网页）；仅在学习者明确需要错题网页时再执行 `prep export mistakes --all --html`（固定覆写 `_agent/prep/views/mistakes.html`，且与 `--out` 互斥）。
 

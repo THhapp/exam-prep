@@ -619,8 +619,10 @@ def cmd_round_grade(args):
                 raise PageError(f"{action} 数据库已提交，但页面与 Markdown 写入失败（{page_detail}；{md_detail}）；"
                                 f"请解除占用后运行 `prep round show {rid} --html` 与 `prep sync` 重建，不要重复批改")
             if page_failures:
+                sync_note = ("；若本次改判改变了总进度，再运行 `prep sync` 刷新根页总览"
+                             if (root is not None and root["id"] != rid) else "")
                 raise PageError(f"{action} 数据库已提交，但页面写入失败（{page_detail}）；"
-                                f"请解除占用后运行 `prep round show {rid} --html` 重建页面，不要重复批改")
+                                f"请解除占用后运行 `prep round show {rid} --html` 重建页面{sync_note}，不要重复批改")
             raise PageError(f"{action} 数据库已提交（页面已更新），但 Markdown 同步失败（{md_detail}）；"
                             "请解除占用后运行 `prep sync` 重建派生文件，不要重复批改")
     print(json.dumps({"round_id": rid, "state": "已批改", "graded_parts": graded_parts,

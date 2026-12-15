@@ -4041,7 +4041,7 @@ class CliTests(PrepTestCase):
                 for node in ast.walk(tree):
                     if isinstance(node, ast.FormattedValue):
                         formatted_values += 1
-                        segment = ast.get_source_segment(src, node)
+                        segment = ast.get_source_segment(src, node.value)
                         self.assertIsNotNone(
                             segment, f"{rel}:{node.lineno}: cannot locate f-string replacement field source")
                         self.assertNotIn(
@@ -4079,8 +4079,14 @@ class CliTests(PrepTestCase):
                 continue
             self.assertIn(key, examples, f"guide --json missing example {key!r}")
 
-        # round_draft: 3 independent parts, matching the 3-part preference in course_set.
+        # round_draft: 3 independent parts, matching the 3-part preference in course_set,
+        # public titles must not leak q1.2's "匀变速" judgement, and required fields must list prompt.
         draft_example = examples["round_draft"]
+        self.assertNotIn("匀变速", draft_example["title"])
+        self.assertNotIn("匀变速", examples["round_update"]["title"])
+        self.assertNotIn("匀变速", examples["course_set"]["roadmap"][0]["title"])
+        draft_required = " ".join(guide["fields"]["round draft"][1])
+        self.assertIn("questions[].parts[].prompt", draft_required)
         draft_parts = [p for q in draft_example["questions"] for p in q["parts"]]
         self.assertEqual(len(draft_parts), 3, f"round_draft must contain 3 independent parts: {draft_parts!r}")
         self.assertEqual(len({p["key"] for p in draft_parts}), 3, "round_draft part keys must be distinct")
@@ -4089,6 +4095,29 @@ class CliTests(PrepTestCase):
                        for m in [re.search(r"(\d+)\s*个?小问", pref)] if m]
         self.assertIn(len(draft_parts), pref_counts,
                       f"round_draft part count must match preferences {prefs!r}")
+
+        # Verify minimal partial updates (course set without name, round update with questions only)
+        # and missing prompt rejection on round draft.
+        c_min = self.new_course("r31_min", course_name="保留课程名")
+        [mpid] = self.add_points([point_spec("最小更新点")], course=c_min)
+        cs_min = self.ok_json("course", "set", obj={"exam_notes": "无名称更新"}, course=c_min)
+        self.assertEqual(cs_min["course"]["name"], "保留课程名")
+        self.assertEqual(cs_min["course"]["exam_notes"], "无名称更新")
+        bad_draft = simple_paper("缺正文草稿", [
+            {"key": "q1.1", "points": [pt_ref(mpid, main=True)], "answer": "A", "rubric": "R"},
+        ])
+        bad_r = self.expect_fail("round", "draft", obj=bad_draft, course=c_min)
+        self.assertIn("prompt", bad_r.stderr)
+        good_draft = simple_paper("原草稿标题", [
+            part("q1.1", [pt_ref(mpid, main=True)], prompt="旧设问", answer="A", rubric="R"),
+        ])
+        mrid = norm_id(self.draft(good_draft, course=c_min)["round_id"])
+        upd_q = self.ok_json("round", "update", str(mrid),
+                             obj={"questions": simple_paper("忽略", [
+                                 part("q1.1", [pt_ref(mpid, main=True)], prompt="新设问", answer="A2", rubric="R2"),
+                             ])["questions"]}, course=c_min)
+        self.assertEqual(upd_q.get("state"), "草稿")
+        self.assertEqual(self.db_round(mrid, course=c_min)["title"], "原草稿标题")
 
         # 1) init (name / exam_date taken from the guide course_set example).
         course_set_example = examples["course_set"]
@@ -4251,11 +4280,13 @@ class CliTests(PrepTestCase):
         self.assertTrue(refs5[0].endswith(".png"))
         self.assertEqual(self.point(main5, course=c5)["state"], "已过")
 
-        # (e) text answer ("不会") allows aux 有错(causes=[]) + main 全对 -> allowed.
+        # (e) realistic non-empty text answer where main part is solved and aux rationale was left unsolved.
         c6, aux6, main6, rid6 = fresh("e")
         g6 = self.grade(rid6, [gpart(
             "q1.1", [res(aux6, "有错"), res(main6, "全对")],
-            answer_text="不会", answer_refs=[], analysis_md="R32 文字作答解析")], course=c6)
+            answer_text="主问按定义列式并得出正确值，附带理由尝试后仍未写出。",
+            answer_refs=[],
+            analysis_md="主问列式与结果可核对，附带目标尝试后未写出理由，无法细分错因。")], course=c6)
         self.assertEqual(g6.get("state"), "已批改")
         rows6 = db_rows_by_key(self.db_grades(rid6, course=c6))
         self.assertEqual(rows6[("q1.1", aux6)]["result"], "有错")
@@ -4388,6 +4419,29 @@ class CliTests(PrepTestCase):
         self.assertIn("R34_2_STEM_SENTINEL", new_root_text)
         self.assertNotIn("R34_2_ANS_SENTINEL", new_root_text)
 
+        # Also verify non-current round regrade when views/r1.html write fails carries BOTH show --html AND prep sync.
+        v1 = self.view_page(rid1, c)
+        v1.unlink()
+        v1.mkdir()
+        try:
+            err_res = self.expect_fail(
+                "round", "grade", str(rid1),
+                obj={"parts": [gpart("q1.1", [res(pid, "有错", ["原理"])],
+                                     answer_text="R34 二次改判作答", analysis_md="R34 二次改判解析")]},
+                course=c)
+            self.assertIn("prep round show 1 --html", err_res.stderr)
+            self.assertIn("prep sync", err_res.stderr)
+            self.assertIn("不要重复批改", err_res.stderr)
+        finally:
+            v1.rmdir()
+        self.ok("round", "show", str(rid1), "--html", course=c)
+        self.ok_json("sync", course=c)
+        self.assertEqual(
+            find_by_id(parse_html(root.read_text(encoding="utf-8")), "overview-btn")
+            .find(cls="ov-ratio").text().strip(),
+            "0/1",
+        )
+
     # ------------------------------------------------------------------
     # R35
     # ------------------------------------------------------------------
@@ -4436,6 +4490,22 @@ class CliTests(PrepTestCase):
         self.assertIn("本次筛选没有找到错题", mk_empty)
         mk_empty_all = self.export_text("mistakes", "--all", course=c_clean)
         self.assertIn("本次筛选没有找到错题", mk_empty_all)
+
+        # Regrading a mistaken part to 全对 must remove it from BOTH default and --all mistakes exports,
+        # even when the underlying point is still not passed (weight=3 -> 初步过).
+        c_rg = self.new_course("r35_regrade_mistake", course_name="R35 改判错题课程")
+        [pid_w3] = self.add_points([point_spec("R35 权重3考点", weight=3)], course=c_rg)
+        rid_rg, _, _ = self.draft_and_publish(simple_paper("R35 改判轮", [
+            part("q1.1", [pt_ref(pid_w3, main=True)], prompt="R35 改判设问", answer="A", rubric="R"),
+        ]), course=c_rg)
+        self.grade(rid_rg, [gpart("q1.1", [res(pid_w3, "粗心", ["计算"])],
+                                  answer_text="初答", analysis_md="初判粗心")], course=c_rg)
+        self.assertNotIn("本次筛选没有找到错题", self.export_text("mistakes", course=c_rg))
+        self.grade(rid_rg, [gpart("q1.1", [res(pid_w3, "全对")],
+                                  answer_text="初答", analysis_md="改判全对")], course=c_rg)
+        self.assertEqual(self.point(pid_w3, course=c_rg)["state"], "初步过")
+        self.assertIn("本次筛选没有找到错题", self.export_text("mistakes", course=c_rg))
+        self.assertIn("本次筛选没有找到错题", self.export_text("mistakes", "--all", course=c_rg))
 
         # empty point library 考点.md copy must not advertise CLI commands.
         c_pts = self.new_course("r35_points_empty", course_name="R35 空考点课程")

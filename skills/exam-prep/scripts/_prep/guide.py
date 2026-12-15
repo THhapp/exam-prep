@@ -16,7 +16,7 @@ GUIDE_POINTS = [
      "scope": "考内", "weight": 2, "source": "通用教材 1.2"},
 ]
 GUIDE_DRAFT = {
-    "title": "斜面受力与匀变速运动",
+    "title": "斜面上的滑块运动",
     "questions": [{
         "key": "q1", "title": "斜面上的滑块运动",
         "stem": r"质量 $m = 2\text{ kg}$ 的滑块从倾角 $\theta = 30^\circ$ 的光滑斜面顶端由静止下滑，斜面长 $L = 4\text{ m}$，取 $g = 10\text{ m/s}^2$。",
@@ -70,7 +70,7 @@ GUIDE_COURSE_SET = {
     "exam_date": "2026-12-30",
     "exam_notes": "闭卷笔试，覆盖受力分析、牛顿运动定律与匀变速直线运动。",
     "roadmap": [
-        {"chapter": "第1章 力学基础", "title": "斜面受力与匀变速运动",
+        {"chapter": "第1章 力学基础", "title": "斜面上的滑块运动",
          "point_ids": [1, 2], "focus": "受力列式与运动学计算"},
     ],
     "preferences": ["每次练习 3 个小问", "先讲评错因再出下一轮"],
@@ -90,7 +90,16 @@ GUIDE_POINT_SPLIT = [
     {"name": "匀变速直线运动基本公式", "criteria": "给定初速度、加速度与时间，能求出末速度与位移。"},
     {"name": "位移与速度关系推理", "criteria": "给定初速度、加速度与位移，能求出时间与末速度。"},
 ]
-GUIDE_ROUND_UPDATE = {"title": "斜面受力与匀变速运动（修订版）"}
+GUIDE_ROUND_UPDATE = {"title": "斜面上的滑块运动（修订版）"}
+
+_EXPORT_NOTE = (
+    "导出/同步：export points 导全量考点详情，export outline 导纲要，"
+    "export feedback --round <id> 仅导已批卷；文本默认输出到终端，"
+    "--out 相对当前工作目录解析且会直接替换已有同名文件（写入前须核对目标），"
+    "禁止写入受保护路径（raw/、练习.html、考点.md、备考纲要.md、复习计划.md、prep.db、assets/、views/）；"
+    "export mistakes [--all] --html 固定覆写 _agent/prep/views/mistakes.html 且与 --out 互斥；"
+    "恢复自动文件用 sync"
+)
 
 GUIDE_COMMANDS = {
     "init": ["init --name <课程名> [--exam-date YYYY-MM-DD]", "course show [--json]",
@@ -112,7 +121,7 @@ GUIDE_FIELDS = {
     "init": {
         "course set": (["name", "exam_date", "exam_notes", "roadmap", "preferences"],
                        ["至少提供 1 个字段（省略的字段保留原值）"],
-                       "仅更新显式字段；name 必填非空；exam_date 为 YYYY-MM-DD，传 null 或空串清除；"
+                       "仅更新显式字段；传 name 时须非空白；exam_date 为 YYYY-MM-DD，传 null 或空串清除；"
                        "exam_notes 传 null 或空串清除；"
                        "roadmap 为对象数组，每项字段 chapter/title/point_ids/focus"
                        "（chapter/focus 默认空串；title 与非空有效考内 point_ids 必填，同轮 point_ids 不得重复"
@@ -140,8 +149,11 @@ GUIDE_FIELDS = {
         "round draft": (["title", "questions[].key/title/stem/images",
                          "questions[].parts[].key/prompt/points/answer/rubric",
                          "questions[].parts[].points[].point_id/is_main/is_objective"],
-                        ["title", "questions 为非空数组", "大题 key 各异", "小问 key 全卷唯一",
-                         "questions[].parts 为非空数组", "questions[].parts[].points 为非空数组",
+                        ["title（非空白）", "questions 为非空数组",
+                         "大题与小问 key 均为非空白字符串（大题 key 各异，小问 key 全卷唯一）",
+                         "questions[].parts 为非空数组",
+                         "questions[].parts[].prompt（非空白）",
+                         "questions[].parts[].points 为非空数组",
                          "questions[].parts[].points[].point_id"],
                         "顶层 title 必填非空；questions[].title 与 questions[].stem 默认空串；"
                         "questions[].parts[].answer 与 questions[].parts[].rubric 默认空串"
@@ -150,7 +162,7 @@ GUIDE_FIELDS = {
                         "草稿与发布卷均须至少 1 个 is_main=true 的主测考点（考内且 criteria 非空）；"
                         "images 为本地图片路径数组（默认 []），支持 .png/.jpg/.jpeg/.webp/.gif，复制到 _agent/prep/assets/"),
         "round update": (["title", "questions"], ["至少提供 title 或 questions 之一"],
-                         "仅草稿可改；title 必填非空；questions 整组替换并重新校验"),
+                         "仅草稿可改；传 title 时须非空白，传 questions 时整组替换并重新校验"),
     },
     "grade": {
         "round grade 首次": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
@@ -167,11 +179,7 @@ GUIDE_FIELDS = {
                              "整问无作答且无附件时，全问各点仅可判 未做 / 废题 或白卷 有错（causes: []）；其余四类传 []；"
                              "correction 可省略，凡传 correction 必给非空 erratum，可同时给非空 answer、rubric 或两者；"
                              "answer_text 默认空串，answer_refs 为字符串或数组；is_main 省略继承卷面（默认 true），"
-                             "显式仅允许主降辅 true→false；is_objective 只读继承卷面（默认 false）；"
-                             "导出/同步：export points 导全量考点详情，export outline 导纲要，"
-                             "export feedback --round <id> 仅导已批卷；文本默认输出到终端，"
-                             "--out 相对当前工作目录解析且禁止写入受保护路径；"
-                             "export mistakes [--all] --html 固定覆写 _agent/prep/views/mistakes.html 且与 --out 互斥"),
+                             "显式仅允许主降辅 true→false；is_objective 只读继承卷面（默认 false）；" + _EXPORT_NOTE),
         "round grade 改判": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
                               "causes", "correction", "point_id", "is_main", "is_objective"],
                              ["顶层 parts 为非空数组，每问由 part 定位（仅既有键，禁补插）",
@@ -186,10 +194,7 @@ GUIDE_FIELDS = {
                              "仅更新显式字段；is_main 仅允许单向主降辅 true→false，禁止辅升主；"
                              "is_objective 只读继承冻结卷面；"
                              "correction 可省略，凡传 correction 必给非空 erratum，可同时给非空 answer、rubric 或两者；"
-                             "导出/同步：export points 导全量考点详情，export outline 导纲要，"
-                             "export feedback --round <id> 仅导已批卷；文本默认输出到终端，"
-                             "--out 相对当前工作目录解析且禁止写入受保护路径；"
-                             "export mistakes [--all] --html 固定覆写 _agent/prep/views/mistakes.html 且与 --out 互斥"),
+                             + _EXPORT_NOTE),
     },
 }
 GUIDE_EXAMPLES = {

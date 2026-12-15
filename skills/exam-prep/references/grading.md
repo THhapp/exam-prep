@@ -74,6 +74,6 @@
 
 题干始终保留冻结原文，标答或采分点修正一律经 `correction` 覆盖区生效。
 
-**完成标志**：正常提交核对 `state: "已批改"`、`graded_parts`、`view_page` 与 `root_updated`（非当前轮返回 `false` 属正常；若改判非当前轮改变了总进度，运行 `prep sync` 同步刷新根页总览）；若报错明确已提交但派生文件失败，先排除占用，用 `prep round show <id> --for-grade` 核对状态，再按报错提示重建（页面失败跑 `prep round show <id> --html`，Markdown 同步失败跑 `prep sync`，两者都失败则两条都执行），成功后再汇报。
+**完成标志**：正常提交核对 `state: "已批改"`、`graded_parts`、`view_page` 与 `root_updated`（非当前轮返回 `false` 属正常）。若报错明确已提交但派生文件失败，先排除占用并用 `prep round show <id> --for-grade` 核对状态，绝不重复批改：历史页失败用 `prep round show <id> --html` 恢复，Markdown 同步失败或改判其他轮次改变了总进度时再用 `prep sync` 刷新根目录文件（双失败则两条都执行），成功后再汇报。
 
 **阻塞退路**：材料缺页或空白先合并追问核清；争议证据不足时回看原图并重新求解；已提交但写页/同步失败时只做重建，不重复提交 `round grade`。
