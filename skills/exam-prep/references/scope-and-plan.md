@@ -7,8 +7,8 @@
 - **首次建库**：走完下面四步，产出考点目录、考情、计划与线索。
 - **补充材料**：只轻扫新增原件，按需 `prep point update`、`prep clue add`、`prep course set` 增量更新。
 - **调范围或权重**：用 `prep point update` 改 `scope`、`weight`、`scope_note`，在 `scope_note` 写明依据。
-- **改计划**：用 `prep course set` 更新 `plan_md`。
-- **查现状**：用 `prep point list --chapter <c> --detail` 看现有考点，用 `prep clue list` 看未关线索。
+- **改计划与偏好**：用 `prep course set` 更新 `plan_md` 或 `preferences`。跨轮操作偏好（题量、节奏、呈现要求）写 `preferences`，阶段性章节安排写 `plan_md`；改 `preferences` 时先 `prep course show --json` 取旧数组，合并或覆写后整组提交。
+- **查现状**：用 `prep point list --chapter <c> --detail --json` 看现有考点，用 `prep clue list` 看未关线索。
 
 ## 1. 进入取什么（低成本轻分诊 `raw/`）
 
