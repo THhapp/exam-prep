@@ -780,6 +780,79 @@ class HtmlTests(PrepTestCase):
         root_review = parse_html(self.root_page(c).read_text(encoding="utf-8"))
         check_tables(root_review, "root-review", 4)
 
+        # Adjacent currency amounts / absolute-value bars must split per cell, not across columns.
+        c2 = self.new_course("r13_amounts")
+        [pid2] = self.add_points([point_spec("R13 金额表格考点")], course=c2)
+        amount_table = "\n".join([
+            "| 列A | 列B |",
+            "|---|---|",
+            "|$5|$10|",
+            "|$5|$x+1$|",
+            "| $5 | $x+1$ |",
+            r"|\$5|\$10|",
+            "|$|x|$|$|y|$|",
+            "|$5|10$|",
+        ])
+        payload2 = simple_paper(
+            "R13 金额轮",
+            [part("q1.1", [pt_ref(pid2, main=True)], prompt="R13_AMOUNT_PROMPT", answer="A", rubric="R")],
+            stem="金额表格：\n\n" + amount_table,
+        )
+        self.draft_and_publish(payload2, course=c2)
+        dom2 = parse_html(self.root_page(c2).read_text(encoding="utf-8"))
+        tables2 = dom2.find_all(cls="tbl")
+        self.assertEqual(len(tables2), 1, "R13 amounts: expected exactly one table")
+        tbl2 = tables2[0]
+        self.assertEqual(len(tbl2.find_all(tag="th")), 2, "R13 amounts: header columns")
+        tbody2 = tbl2.find(tag="tbody")
+        self.assertIsNotNone(tbody2)
+        rows2 = tbody2.find_all(tag="tr")
+        self.assertEqual(len(rows2), 6, "R13 amounts: body row count")
+
+        def row_cells(index):
+            tds = rows2[index].find_all(tag="td")
+            return tds, [_math_nodes(td) for td in tds]
+
+        # |$5|$10| -> two plain-text amount cells, no math
+        tds, maths = row_cells(0)
+        self.assertEqual(len(tds), 2, "R13 amounts |$5|$10| must split into 2 cells")
+        self.assertEqual([td.text().strip() for td in tds], ["$5", "$10"])
+        self.assertEqual(sum(len(m) for m in maths), 0, "R13 amounts |$5|$10| must have 0 math nodes")
+
+        # |$5|$x+1$| -> literal $5 then math x+1
+        tds, maths = row_cells(1)
+        self.assertEqual(len(tds), 2, "R13 amounts |$5|$x+1$| must split into 2 cells")
+        self.assertEqual(tds[0].text().strip(), "$5")
+        self.assertEqual(len(maths[0]), 0)
+        self.assertEqual(len(maths[1]), 1, "R13 amounts |$5|$x+1$| cell 2 must hold one math node")
+        self.assertEqual(maths[1][0].text().strip(), "x+1")
+
+        # | $5 | $x+1$ | -> same split with spaces around delimiters
+        tds, maths = row_cells(2)
+        self.assertEqual(len(tds), 2, "R13 amounts | $5 | $x+1$ | must split into 2 cells")
+        self.assertEqual(tds[0].text().strip(), "$5")
+        self.assertEqual(len(maths[0]), 0)
+        self.assertEqual(len(maths[1]), 1, "R13 amounts spaced cell 2 must hold one math node")
+        self.assertEqual(maths[1][0].text().strip(), "x+1")
+
+        # |\$5|\$10| -> escaped dollar signs restored as literal text, no math
+        tds, maths = row_cells(3)
+        self.assertEqual(len(tds), 2, "R13 amounts escaped dollars must split into 2 cells")
+        self.assertEqual([td.text().strip() for td in tds], ["$5", "$10"])
+        self.assertEqual(sum(len(m) for m in maths), 0, "R13 amounts escaped dollars must have 0 math nodes")
+
+        # |$|x|$|$|y|$| -> absolute-value bars stay inside their own math cells
+        tds, maths = row_cells(4)
+        self.assertEqual(len(tds), 2, "R13 amounts |$|x|$|$|y|$| must split into 2 cells")
+        self.assertEqual([len(m) for m in maths], [1, 1], "R13 amounts abs cells must each hold one math node")
+        self.assertEqual([m[0].text().strip() for m in maths], ["|x|", "|y|"])
+
+        # |$5|10$| -> a genuine formula may still contain a pipe
+        tds, maths = row_cells(5)
+        self.assertEqual(len(tds), 1, "R13 amounts |$5|10$| must remain a single formula cell")
+        self.assertEqual(len(maths[0]), 1)
+        self.assertEqual(maths[0][0].text().strip(), "5|10")
+
     # ------------------------------------------------------------------
     # R14
     # ------------------------------------------------------------------

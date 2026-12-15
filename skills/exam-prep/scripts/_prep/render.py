@@ -104,6 +104,32 @@ def _is_table_sep(line):
     return bool(cells) and all(re.fullmatch(r":?-{3,}:?", c) for c in cells)
 
 
+_AMOUNT_TEXT = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+_CLOSE_PUNCT = "|,.;:!?)]}，。；：！？）》】"
+
+
+def _dollar_looks_cross_cell(s, i, close):
+    """单美元公式候选跨列时判定是否为相邻金额误匹配（如 |$5|$10|、|$5|$x+1$|）。"""
+    inner = s[i + 1:close]
+    if "|" not in inner:
+        return False
+    n = len(s)
+    if close + 1 < n and s[close + 1].isdigit():
+        return True
+    pre = inner.split("|", 1)[0].strip()
+    if not _AMOUNT_TEXT.fullmatch(pre):
+        return False
+    if s[close - 1] == "|" and close + 1 < n \
+            and not (s[close + 1].isspace() or s[close + 1] in _CLOSE_PUNCT):
+        return True
+    k = close + 1
+    while k < n and s[k] != "|":
+        if s[k] == "$" and not _escaped(s, k):
+            return True
+        k += 1
+    return False
+
+
 def _split_table_cells(line):
     """按行内代码、数学定界与转义感知切分表格行；返回 (cells, had_top_pipe)。"""
     s = line.strip()
@@ -167,11 +193,15 @@ def _split_table_cells(line):
                 j, close = i + 1, -1
                 while j < n:
                     if s[j] == "$" and not (j + 1 < n and s[j + 1] == "$") \
-                            and not s[j - 1].isspace() and not _escaped(s, j):
-                        close = j
-                        break
+                            and not _escaped(s, j):
+                        if s[j - 1].isspace():
+                            if j + 1 < n and not s[j + 1].isspace():
+                                break
+                        else:
+                            close = j
+                            break
                     j += 1
-                if close != -1:
+                if close != -1 and not _dollar_looks_cross_cell(s, i, close):
                     buf.append(s[i:close + 1])
                     i = close + 1
                     continue
