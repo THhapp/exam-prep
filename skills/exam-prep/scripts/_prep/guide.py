@@ -115,10 +115,14 @@ GUIDE_FIELDS = {
         "round grade 首次": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
                               "causes", "correction", "point_id", "is_main", "is_objective"],
                              ["parts[].part 全量覆盖全部小问与考点", "result（单考点）或 results[]（多考点）", "analysis_md（每问非空）", "仅传 correction 时，correction.erratum 必填非空"],
+                             "result 合法枚举（6 档）：全对 / 粗心 / 有错 / 非独立 / 未做 / 废题；"
+                             "causes 合法枚举（6 类）：能力类 记忆 / 原理 / 方法，执行类 审题 / 计算 / 漏写；"
                              "causes 默认 []；answer_text 默认空串，analysis_md 必填非空；answer_refs 为字符串或数组；is_main 省略继承卷面（默认 true），显式仅允许主降辅 true→false；is_objective 只读继承卷面（默认 false）；correction 可省略，提供时可改 answer 或 rubric，并须给非空 erratum"),
         "round grade 改判": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
                               "causes", "correction", "point_id", "is_main", "is_objective"],
                              ["parts[].part（仅既有键，禁补插）", "改 result 时显式提供新 causes", "仅传 correction 时，correction.erratum 必填非空"],
+                             "result 合法枚举（6 档）：全对 / 粗心 / 有错 / 非独立 / 未做 / 废题；"
+                             "causes 合法枚举（6 类）：能力类 记忆 / 原理 / 方法，执行类 审题 / 计算 / 漏写；"
                              "仅更新显式字段；is_main 仅允许单向主降辅 true→false，禁止辅升主；is_objective 只读继承冻结卷面；correction 可省略，提供时可改 answer 或 rubric，并须给非空 erratum"),
     },
 }

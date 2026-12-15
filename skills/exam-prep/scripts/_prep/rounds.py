@@ -2,6 +2,7 @@
 import json
 
 from .render import _write_or_raise, render_root_html, render_round_html, write_page
+from .reports import sync_points_md
 from .store import (
     ABILITY,
     CAUSES,
@@ -583,6 +584,7 @@ def cmd_round_grade(args):
                 raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，无法批改")
             paper = json.loads(row["paper_json"])
             graded_parts = submit_grade(conn, paths, row, paper, parts_in, warnings, created)
+        sync_points_md(conn, paths)
         action = f"round grade r{rid}"
         try:
             write_page(paths["views"] / f"r{rid}.html", render_round_html(conn, paths, rid))

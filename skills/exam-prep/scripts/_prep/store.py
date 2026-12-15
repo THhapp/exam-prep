@@ -239,7 +239,8 @@ def prep_paths(course):
     root = Path(course).resolve()
     base = root / "_agent" / "prep"
     return {"root": root, "base": base, "db": base / "prep.db", "assets": base / "assets",
-            "views": base / "views", "root_page": root / "练习.html"}
+            "views": base / "views", "root_page": root / "练习.html",
+            "points_md": root / "考点.md", "plan_md": root / "计划.md"}
 
 
 _OPEN_DBS = []
