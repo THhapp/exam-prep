@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,7 +32,7 @@ def esc(text):
 
 
 def math_span(content, block):
-    return f'<span class="math" data-block="{1 if block else 0}">{esc(content)}</span>'
+    return f'<span class="math" data-block="{1 if block else 0}">{esc(content.replace("\x00", "\n"))}</span>'
 
 
 def _escaped(text, idx):
@@ -52,11 +53,30 @@ def inline(text):
             i += 2
             continue
         if c == "`":
-            j = text.find("`", i + 1)
-            if j != -1:
-                out.append("<code>" + esc(text[i + 1:j]) + "</code>")
-                i = j + 1
+            k = 1
+            while i + k < n and text[i + k] == "`":
+                k += 1
+            fence = "`" * k
+            j = i + k
+            close = -1
+            while True:
+                j = text.find(fence, j)
+                if j == -1:
+                    break
+                if (j == 0 or text[j - 1] != "`") and (j + k == n or text[j + k] != "`"):
+                    close = j
+                    break
+                j += 1
+            if close != -1:
+                inner = text[i + k:close]
+                if len(inner) >= 2 and inner[0] == " " and inner[-1] == " " and inner.strip(" "):
+                    inner = inner[1:-1]
+                out.append("<code>" + esc(inner) + "</code>")
+                i = close + k
                 continue
+            out.append(esc(fence))
+            i += k
+            continue
         if c == "\\" and i + 1 < n and text[i + 1] == "(" and not _escaped(text, i):
             j = text.find("\\)", i + 2)
             if j != -1:
@@ -68,10 +88,13 @@ def inline(text):
                 out.append("$")
                 i += 1
                 continue
-            if (i == 0 or text[i - 1] != "$") and i + 1 < n and not text[i + 1].isspace():
-                close, line_end = -1, text.find("\n", i + 1)
-                if line_end == -1:
-                    line_end = n
+            if (i == 0 or text[i - 1] != "$") and i + 1 < n and not text[i + 1].isspace() and text[i + 1] != "\x00":
+                close = -1
+                line_end = n
+                for stop in ("\n", "\x00"):
+                    pos = text.find(stop, i + 1)
+                    if pos != -1 and pos < line_end:
+                        line_end = pos
                 for j in range(i + 1, line_end):
                     if text[j] == "$" and not (j + 1 < n and text[j + 1] == "$") \
                             and not text[j - 1].isspace() and not _escaped(text, j):
@@ -108,8 +131,13 @@ def _is_table_sep(line):
 
 _AMOUNT_TEXT = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
 _CLOSE_PUNCT = "|,.;:!?)]}，。；：！？）》】"
-_OL_ITEM = re.compile(r"^\s*(\d+)\.\s+")
+_OL_ITEM = re.compile(r"^\s*(\d{1,9})\.\s+")
 _UL_ITEM = re.compile(r"^\s*-\s+")
+
+
+def _inline_para(lines):
+    """整段解析行内语法并把单换行转为 <br>（兼容跨行 **加粗**、`代码`、\\(...\\)）。"""
+    return inline("\x00".join(lines)).replace("\x00", "<br>")
 
 
 def _dollar_looks_cross_cell(s, i, close):
@@ -301,7 +329,7 @@ def rich_blocks(text):
                     i += 1
                     blocks.append(("math", math_span("\n".join(buf).strip(), True)))
                 else:
-                    blocks.append(("p", "<p>" + "<br>".join(inline(ln) for ln in ["$$" + buf[0]] + buf[1:]) + "</p>"))
+                    blocks.append(("p", "<p>" + _inline_para(["$$" + buf[0]] + buf[1:]) + "</p>"))
                     continue
             if tail.strip():
                 blocks.append(("p", "<p>" + inline(tail.strip()) + "</p>"))
@@ -327,9 +355,14 @@ def rich_blocks(text):
         if ol_match:
             flush_tables()
             start_num = int(ol_match.group(1))
+            expected = start_num
             items = []
-            while i < n and _OL_ITEM.match(lines[i]):
+            while i < n:
+                m = _OL_ITEM.match(lines[i])
+                if not m or int(m.group(1)) != expected:
+                    break
                 items.append("<li>" + inline(_OL_ITEM.sub("", lines[i], count=1)) + "</li>")
+                expected += 1
                 i += 1
             start_attr = f' start="{start_num}"' if start_num != 1 else ""
             blocks.append(("ol", f"<ol{start_attr}>" + "".join(items) + "</ol>"))
@@ -338,14 +371,17 @@ def rich_blocks(text):
         while i < n:
             nxt = lines[i]
             ns = nxt.strip()
-            if not ns or ns.startswith("```") or ns.startswith("$$") or _UL_ITEM.match(nxt) or _OL_ITEM.match(nxt):
+            if not ns or ns.startswith("```") or ns.startswith("$$") or _UL_ITEM.match(nxt):
+                break
+            m_ol = _OL_ITEM.match(nxt)
+            if m_ol and int(m_ol.group(1)) == 1:
                 break
             if _has_table_pipe(nxt) and i + 1 < n and _is_table_sep(lines[i + 1]):
                 break
             para.append(nxt)
             i += 1
         flush_tables()
-        blocks.append(("p", "<p>" + "<br>".join(inline(ln) for ln in para) + "</p>"))
+        blocks.append(("p", "<p>" + _inline_para(para) + "</p>"))
     flush_tables()
     return blocks
 
@@ -417,7 +453,7 @@ def _overview_metrics(conn):
 
     priority.sort(key=sort_key)
     return {
-        "course": course, "valid": valid, "active": active, "excluded": excluded,
+        "course": course, "all_points": len(derived), "valid": valid, "active": active, "excluded": excluded,
         "counts": counts, "total": len(active), "passed": counts["已过"],
         "chapters": list(chapters.values()), "priority": priority,
     }
@@ -476,7 +512,7 @@ def render_overview_html(conn, metrics=None):
     course, counts, total, passed = m["course"], m["counts"], m["total"], m["passed"]
     out = ['<div class="ov">']
 
-    pct_txt = f"{round(passed / total * 100)}%" if total else "0%"
+    pct_txt = f"{int(passed * 100 / total + 0.5)}%" if total else "0%"
     due = _exam_due_badge(course.get("exam_date"))
     out.append('<div class="ov-sec"><div class="ov-h"><span>总进度</span></div>'
                f'<div class="ov-hero-top"><div class="ov-hero-num"><span class="ov-pct">{pct_txt}</span>'
@@ -494,8 +530,10 @@ def render_overview_html(conn, metrics=None):
             f'<span class="ov-stat-k"><i style="background:{color}"></i>{label}</span></div>'
             for label, val, color in stat_items
         ) + '</div>')
-    elif not m["valid"]:
+    elif m["all_points"] == 0:
         out.append('<div class="ov-empty">尚未导入考点</div>')
+    elif not m["valid"]:
+        out.append(f'<div class="ov-empty">当前无有效考点（{m["all_points"]} 个已停用/已拆分）</div>')
     else:
         out.append(f'<div class="ov-empty">当前无考内考点（另有 {m["excluded"]} 个考点已标为不考/了解）</div>')
     out.append('</div>')
@@ -701,7 +739,7 @@ def render_article(paths, pmap, q, qid, h2_text, rows_by_part=None, sid_prefix="
         parts_html.append(
             f'<section class="part" id="{esc(sid)}"{attrs}><b>({pi})</b><div class="part-body">'
             f'<div class="rich">{rich(part.get("prompt", ""))}</div>{assessment}</div></section>')
-        sub_nav.append(f'<a class="sub" href="#{esc(sid)}"><span>({pi})</span>{dot}</a>')
+        sub_nav.append(f'<a class="sub" href="#{esc(urllib.parse.quote(sid, safe=""))}"><span>({pi})</span>{dot}</a>')
     figs = "".join(figure_button(paths, img, f"题图 {k + 1}") for k, img in enumerate(q.get("images", [])))
     art = (f'<article id="{esc(qid)}"><h2>{esc(h2_text)}</h2>'
            f'<div class="rich">{rich(q.get("stem", ""))}</div>{figs}{"".join(parts_html)}</article>')

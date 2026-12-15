@@ -14,7 +14,7 @@
 | 学习者明确未尝试且本轮跳过不再补答 | 判 `未做` |
 | 有完整作答 | 进入独立核查 |
 
-**作答转写与附件**：多页手写照片仍按顺序传入 `answer_refs`，由程序持久化到 `_agent/prep/assets/` 供跨会话复核原图；`answer_text` 须忠实转写学习者作答，**按原答步骤分行或分条写出**（不要把多步推导挤成无换行的整块文字），评阅页检测到 `answer_text` 时默认只展示文字，方便学习者顺手自查识别准确性，仅纯图无文字时才内联图片。
+**作答转写与附件**：多页手写照片仍按顺序传入 `answer_refs`，由程序持久化到 `_agent/prep/assets/` 供跨会话复核原图；`answer_text` 须忠实转写学习者作答，**按原答步骤分行或分条写出**（不要把多步推导挤成无换行的整块文字）。评阅页在 `answer_text` 去空白后非空时只渲染文字、不内联答卷图片（方便顺手自查识别准确性，原图可凭 `answer_refs` 中的文件名在 `_agent/prep/assets/` 回看）；仅当 `answer_text` 为空或只有空白且存在 `answer_refs` 时才内联图片。
 材料缺页或没看清时先合并短问核清，再开判。
 
 ## 2. 做什么判断（独立复核与四条判定边界）
@@ -63,7 +63,7 @@
 
 每问共用一份 `answer_text / answer_refs / analysis_md`（改判任一共享字段会同步该问全部考点）。正文与有序图片至少提供一种；整问均 `未做/废题`、或白卷 `有错` 且 `causes: []` 时 `answer_text` 与 `answer_refs` 可都留空（`analysis_md` 仍须非空），纯照片且无文字转写时可单独传 `answer_refs`。多考点用 `results[]` 分列 `point_id / result / causes`，需降辅时在对应项写 `is_main: false`；`粗心` 只填执行类且至少 1 项，常规 `有错` 至少 1 项能力类（可叠加执行类），其余四类传 `[]`；非空解析写在小问层并覆盖全部考点（不要在 `results[]` 项内写 `analysis_md`）。
 
-**首次批改**：调用 `prep round grade <id>` 一次提交全卷全部小问与考点（提交后程序自动刷新历史页、根页、`考点.md` 以及有轮次纲要时的 `备考纲要.md`），正常提交核对 `state`、`graded_parts`、`view_page` 与 `root_updated` 后，用 2–3 句直白汉语向学习者汇报结论、错因与下一步建议。**汇报「下一步」时默认遵循渐进滚动原则**：建议下一轮按 `备考纲要.md` 推进下一主题新点，同时顺带穿插回炉本轮 1–2 个错点（切忌因为本轮错得多就建议下一轮全盘重考全部错题）；仅当学习者主动要求专刷错题或本阶段已无新点时才建议纯复测轮。若报错明确已提交但写页或同步失败，先排除障碍，用 `prep round show <id> --for-grade` 核对已批改状态与实际判定，再按报错提示执行 `prep round show <id> --html` 重建页面或 `prep sync` 重建派生文件（无需重交批改）。
+**首次批改**：调用 `prep round grade <id>` 一次提交全卷全部小问与考点（提交后程序写入本轮历史页 `_agent/prep/views/r<id>.html`，按当前展示轮刷新根页，并刷新 `考点.md` 及已有轮次纲要或已存在时的 `备考纲要.md`），正常提交核对 `state`、`graded_parts`、`view_page` 与 `root_updated` 后，用 2–3 句直白汉语向学习者汇报结论、错因与下一步建议。**汇报「下一步」时默认遵循渐进滚动原则**：建议下一轮按 `备考纲要.md` 推进下一主题新点，同时顺带穿插回炉本轮 1–2 个错点（切忌因为本轮错得多就建议下一轮全盘重考全部错题）；仅当学习者主动要求专刷错题或本阶段已无新点时才建议纯复测轮。若报错明确已提交但写页或同步失败，先排除障碍，用 `prep round show <id> --for-grade` 核对已批改状态与实际判定，再按报错提示重建：页面失败执行 `prep round show <id> --html`，Markdown 同步失败执行 `prep sync`，两者都失败则两条都执行（无需重交批改）。
 
 **跨会话争议改判**：先执行 `prep round show <id> --for-grade`，按小问键与考点 ID 对齐 `questions` 与 `existing_grades`——以 `existing_grades` 核对当前生效主辅身份（避免回传冻结卷面的旧 `is_main` 触发辅升主报错），以 `effective_answer / effective_rubric` 核对当前依据。随后对 `已批改` 轮做局部原子提交（`prep round grade <id>`）：仅传变化字段，改 `result` 时显式传新 `causes`（清空传 `[]`），复核同问各点与受影响后问并在同次提交中重写已失效的共享解析；再次勘误时未改的标答或采分点会保留，新 `erratum` 须写全仍有效的勘误说明。按下列五类情形处理：
 
@@ -75,6 +75,6 @@
 
 题干始终保留冻结原文，标答或采分点修正一律经 `correction` 覆盖区生效。
 
-**完成标志**：正常提交核对 `state: "已批改"`、`graded_parts`、`view_page`（`_agent/prep/views/r<id>.html`）与 `root_updated`（非当前轮返回 `false` 属正常）；若走写页或同步失败恢复路径，用 `prep round show <id> --for-grade` 核对已批改状态与实际判定，用 `prep round show <id> --html` 核对返回的历史页路径与根页更新标志（仅 `考点.md` / `备考纲要.md` 同步失败时跑 `prep sync`），成功后再汇报。
+**完成标志**：正常提交核对 `state: "已批改"`、`graded_parts`、`view_page`（`_agent/prep/views/r<id>.html`）与 `root_updated`（非当前轮返回 `false` 属正常）；若走写页或同步失败恢复路径，用 `prep round show <id> --for-grade` 核对已批改状态与实际判定，页面失败用 `prep round show <id> --html` 核对返回的历史页路径与根页更新标志，仅 Markdown 同步失败跑 `prep sync`（两者都失败则两条都执行），成功后再汇报。
 
 **阻塞退路**：材料缺页或空白先用 1 次合并短问核清；争议证据不足时回看原图、重新求解后再改判；已提交但写页或同步失败时只执行 `prep round show <id> --html` 或 `prep sync` 恢复，不要重复提交 `round grade`。
