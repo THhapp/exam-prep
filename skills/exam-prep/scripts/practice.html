@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>@@title@@</title>
+<style>
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;color:#202f42;background:#f4f6f8;font:16px/1.75 system-ui,"Microsoft YaHei","PingFang SC",sans-serif;--accent:#006959}
+header{background:#fff;border-bottom:1px solid #dde3e6;position:sticky;top:0;z-index:2}
+.bar,main{max-width:85rem;margin:auto;display:flex;gap:1.25rem;padding:.85rem 1.5rem}
+.bar{align-items:center;flex-wrap:wrap;gap:.6rem}
+.bar strong{font-size:1.12rem;margin-right:auto}.bar small{color:#566678}
+em{font-style:normal;background:#e0f3ee;color:var(--accent);padding:.12rem .6rem;border-radius:6px;font-weight:700}
+button,select{cursor:pointer;background:#fff;color:inherit;border:1px solid #ccd6dd;padding:.5rem .85rem;border-radius:7px;font:inherit;line-height:1.35}
+button:hover,select:hover,a:hover,a.active{background:#e1f2ee;color:var(--accent)}
+#print{background:var(--accent);color:#fff;border:none}
+#print:hover{background:#005247}
+main{align-items:flex-start;padding-top:1.5rem}
+nav{width:11rem;flex:none;position:sticky;top:6.5rem;max-height:78vh;overflow:auto}
+nav summary,small{color:#566678;font-size:.85rem;font-weight:600}
+summary{cursor:pointer}
+a{display:block;text-decoration:none;color:inherit;font-weight:600;padding:.3rem .55rem;border-radius:5px}
+a.sub{font-size:.86rem;font-weight:400;padding:.18rem .55rem .18rem 1rem}a.sub .badge{margin-left:.2rem;border-color:#cbd6dd;color:#44576a}
+#sheet{flex:1;min-width:0;max-width:72rem}
+#empty{display:block;margin:0 auto 1rem}
+article{background:#fff;padding:1.5rem clamp(1rem,3.5vw,2.75rem);margin-bottom:1rem;border:1px solid #dee5ea;border-radius:12px}
+h2{font-size:1.3rem;margin:0 0 .7rem;border-left:4px solid var(--accent);padding-left:.8rem}
+section.part{margin-top:1rem;border-top:1px solid #e4eaed;padding-top:.85rem;display:grid;grid-template-columns:max-content minmax(0,1fr);column-gap:.45rem;align-items:start}
+section.part>b{color:var(--accent);font-weight:700;white-space:nowrap;line-height:1.75}
+section.part>.part-body,section.part>.rich,section.part>.assessment{grid-column:2;min-width:0}
+article,section.part,.figure{scroll-margin-top:6.5rem}
+.rich{min-width:0;overflow-wrap:anywhere;line-height:1.8}
+.rich p{margin:0 0 .65em}
+.rich p:last-child{margin-bottom:0}
+.rich ul{margin:.2em 0 .65em;padding-left:1.4em;list-style:disc}.rich ul:last-child{margin-bottom:0}
+.rich li{margin:.3em 0}.rich li:last-child{margin-bottom:0}
+pre,code{font:.94rem/1.6 Consolas,monospace;background:#eff3f7;border-radius:4px}pre code{padding:0;background:none}
+code{padding:.1rem .3rem}pre{padding:.9rem;overflow:auto;white-space:pre;margin:.55rem 0}
+.math{display:inline-block;max-width:100%;overflow-x:auto;overflow-y:hidden;vertical-align:middle}.math[data-block="1"]{display:block;margin:.55rem 0;padding:.15rem 0}
+.wide{display:block;overflow-x:auto;margin:.55rem 0}
+.tables{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.65rem 1.1rem;align-items:start;margin:.55rem 0;min-width:0}
+.tbl{min-width:0;overflow-x:auto}.tbl>table{width:100%}
+.cap{font-weight:600;color:#44576a;margin-bottom:.15rem}
+table{border-collapse:collapse;font-size:inherit;white-space:normal}
+th,td{padding:.35rem .7rem;border:1px solid #dbe2e7;text-align:left;vertical-align:top;line-height:1.5}
+th{background:#eff4f6}
+.figure{max-width:100%;padding:0;border:0;background:none;display:block;margin:1rem auto;cursor:zoom-in}button.figure:hover{background:none}
+img{display:block;max-width:100%;height:auto}
+dialog{max-width:96vw;max-height:92vh;border:0;border-radius:8px;padding:0;background:#fff}
+dialog img{max-width:none}dialog button{position:sticky;top:0;left:0;margin:.5rem;z-index:1}
+dialog::backdrop{background:#102133ab}
+.assessment{margin-top:.75rem;padding:.85rem 1rem;border:1px solid #d6e6e1;border-radius:10px;background:#f5faf8}
+.verdicts{display:flex;flex-wrap:wrap;gap:.4rem .5rem;margin-bottom:.8rem}
+.verdict{display:inline-flex;align-items:center;gap:.4rem;padding:.15rem .35rem .15rem .65rem;border:1px solid #d3dce3;border-radius:999px;background:#fff;color:#33465a;font-size:.88rem;font-weight:600;line-height:1.5}
+.v-point{white-space:nowrap}.badge{display:inline-block;padding:.02rem .5rem;border:1px solid currentColor;border-radius:999px;background:#fff;font-size:.8rem;font-weight:700;line-height:1.5}
+.cause-tag{display:inline-block;padding:.02rem .5rem;border-radius:999px;background:#fde7d6;color:#8a3d00;font-size:.78rem;font-weight:700;line-height:1.5;white-space:nowrap}
+.v-ok{background:#e7f6ec;border-color:#b6dfc4;color:#17683a}.v-slip{background:#fdf4d8;border-color:#ecd186;color:#855600}
+.v-err{background:#fdeae5;border-color:#f1bcae;color:#a03217}.v-dep{background:#e8f0f7;border-color:#b9cee1;color:#35597a}
+.v-skip{background:#eff2f4;border-color:#d2dae0;color:#4b5a68}.v-void{background:#f0ebf7;border-color:#cbbfe1;color:#59457c}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin:.35rem 0 .9rem}
+.pair>div{min-width:0}.pair>div+div{border-left:1px solid #c9d8d4;padding-left:1rem}
+.pair small,.analysis small{display:block;margin-bottom:.3rem;letter-spacing:.02em}
+.erratum{margin:.35rem 0 .6rem;padding:.45rem .75rem;border:1px solid #f0d188;border-radius:7px;background:#fff5d9;color:#7a4d00;font-weight:600}
+.analysis{margin-top:.5rem;padding:.6rem .85rem;border-left:3px solid var(--accent);border-radius:0 8px 8px 0;background:#fff}
+.assessment details{margin-top:.5rem;border-top:1px dashed #d5e0e2;padding-top:.4rem}.assessment summary{color:var(--accent);font-weight:600;margin-bottom:.3rem}
+.empty-state{max-width:36rem;margin:2.5rem auto;padding:2.75rem 2rem;text-align:center;color:#5b6b7c;background:#fff;border:1px dashed #c6d3da;border-radius:14px;line-height:2}
+.empty-state :is(h2,h3){border:0;padding:0;margin:0 0 .4rem;color:#202f42}.empty-state p{margin:.35rem 0}
+section.part.filtered,article.skip{display:none}
+.plain :is(.assessment,select,.badge){display:none}
+@media(max-width:48rem){
+main{display:block;padding:.65rem}
+.bar{padding:.6rem;font-size:.8rem}
+.bar strong{width:100%}
+nav{position:static;width:100%;margin:.5rem 0}
+.pair{display:block}
+.pair>div+div{border:0;padding:0;margin-top:.6rem}
+article{padding:1rem .9rem}
+article,section.part{scroll-margin-top:10rem}
+.tables{grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr))}
+}
+@media print{
+body{background:#fff;font-size:11pt}
+nav,button:not(.figure),select,#empty,dialog{display:none!important}
+header{position:static;background:none;border-bottom:1px solid #aaa}
+main,.bar{display:block;max-width:none;padding:0 0 .4rem}
+#sheet{max-width:none}
+article{border:none;padding:0;margin-bottom:.8rem}
+body:not(.plain) section.part.filtered{display:grid}body:not(.plain) article.skip{display:block}
+pre,.wide,th,td{white-space:pre-wrap;overflow:visible;overflow-wrap:anywhere}
+.math,.math[data-block="1"]{overflow:visible;white-space:normal;max-width:none}
+.tables{display:block}.tbl{margin-bottom:.4rem;overflow:visible}.tbl>table{width:auto}
+h2,b{break-after:avoid}
+img,tr,.verdicts,.erratum{break-inside:avoid}
+.assessment{border:1px solid #aaa;background:#fff}
+.pair{display:block}
+.pair>div+div{border:none;padding:0;margin-top:.5rem}
+}
+</style>
+</head>
+<body>
+<header><div class="bar"><strong>@@heading@@</strong><small>@@time@@</small><em>@@mode@@</em>@@controls@@<button id="print" type="button">打印完整@@mode@@</button></div></header>
+<main><nav><details open><summary>本卷题目</summary>@@nav@@</details></nav>
+<div id="sheet"><button hidden id="empty" type="button">无匹配小问 · 显示全部</button>@@content@@</div></main>
+<dialog><button type="button">关闭</button><img alt="原尺寸题图"></dialog>
+@@math@@
+<script>
+const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
+for(const node of all('.math')){
+ const raw=node.textContent;
+ try{katex.render(raw,node,{output:'mathml',displayMode:node.dataset.block==='1',trust:false,throwOnError:true})}
+ catch{node.textContent='公式原文：'+raw}
+}
+const menu=$('nav details'),pick=$('#filter-select'),toggle=$('#switcher'),zoom=$('dialog'),empty=$('#empty');
+if(menu&&innerWidth<768)menu.open=false;
+function filter(){
+ const v=pick?pick.value:'';
+ for(const p of all('section.part'))
+  p.classList.toggle('filtered',!!v&&!(p.dataset.filters||'').split(' ').includes(v));
+ for(const q of all('article'))
+  q.classList.toggle('skip',!q.querySelector('section.part:not(.filtered)'));
+ if(empty)empty.hidden=!!$('section.part:not(.filtered)');
+}
+if(pick){
+ pick.onchange=filter;
+ if(empty)empty.onclick=()=>{pick.value='';filter()};
+}
+if(toggle)toggle.onclick=()=>{
+ const plain=document.body.classList.toggle('plain');
+ if(pick){pick.value='';filter()}
+ $('em').textContent=plain?'试卷':'评阅';
+ toggle.textContent=plain?'查看评阅':'查看试卷';
+ $('#print').textContent='打印完整'+$('em').textContent;
+ const q=all('article:not(.skip)').find(a=>a.getBoundingClientRect().bottom>120);
+ if(q)q.scrollIntoView();
+};
+for(const a of all('nav a'))a.onclick=()=>{
+ if(pick){pick.value='';filter()}
+ if(innerWidth<768&&menu)menu.open=false
+};
+function anchorId(a){
+ try{return decodeURIComponent(a.hash.slice(1))}catch{return a.hash.slice(1)}
+}
+function locate(){
+ const q=all('article:not(.skip)').find(a=>a.getBoundingClientRect().bottom>145);
+ for(const a of all('nav a:not(.sub)'))a.classList.toggle('active',!!q&&anchorId(a)===q.id)
+}
+addEventListener('scroll',locate);locate();
+for(const b of all('.figure'))b.onclick=()=>{
+ const img=b.querySelector('img');
+ if(!img)return;
+ zoom.querySelector('img').src=img.src;
+ zoom.showModal()
+};
+zoom.querySelector('button').onclick=()=>zoom.close();
+zoom.addEventListener('click',e=>{if(e.target===zoom)zoom.close()});
+if(!$('article'))$('#print').hidden=true;
+$('#print').onclick=()=>window.print();
+let folded=[];
+onbeforeprint=()=>{folded=all('article details:not([open])');folded.forEach(d=>d.open=true)};
+onafterprint=()=>folded.forEach(d=>d.open=false);
+</script>
+</body>
+</html>
