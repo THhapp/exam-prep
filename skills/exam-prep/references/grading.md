@@ -14,7 +14,8 @@
 | 学习者明确未尝试且本轮跳过不再补答 | 判 `未做` |
 | 有完整作答 | 进入独立核查 |
 
-多页答卷按顺序传入 `answer_refs` 数组，由程序持久化到 `_agent/prep/assets/`。材料缺页或没看清时先合并短问核清，再开判。
+**作答转写与附件**：多页手写照片仍按顺序传入 `answer_refs`，由程序持久化到 `_agent/prep/assets/` 供跨会话复核原图；`answer_text` 须忠实转写学习者作答，评阅页检测到 `answer_text` 时默认只展示文字，方便学习者顺手自查识别准确性，仅纯图无文字时才内联图片。
+材料缺页或没看清时先合并短问核清，再开判。
 
 ## 2. 做什么判断（独立复核与四条判定边界）
 
@@ -60,7 +61,7 @@
 
 ## 4. 一次写入与五类争议改判
 
-每问共用一份 `answer_text / answer_refs / analysis_md`（改判任一共享字段会同步该问全部考点）。正文与有序图片至少提供一种；整问均 `未做/废题`、或白卷 `有错` 且 `causes: []` 时可都留空，纯照片答卷可单独传 `answer_refs`。多考点用 `results[]` 分列 `point_id / result / causes`，需降辅时在对应项写 `is_main: false`；`粗心` 只填执行类且至少 1 项，常规 `有错` 至少 1 项能力类（可叠加执行类），其余四类传 `[]`；非空解析写在小问层并覆盖全部考点（不要在 `results[]` 项内写 `analysis_md`）。
+每问共用一份 `answer_text / answer_refs / analysis_md`（改判任一共享字段会同步该问全部考点）。正文与有序图片至少提供一种；整问均 `未做/废题`、或白卷 `有错` 且 `causes: []` 时可都留空，纯照片且无文字转写时可单独传 `answer_refs`。多考点用 `results[]` 分列 `point_id / result / causes`，需降辅时在对应项写 `is_main: false`；`粗心` 只填执行类且至少 1 项，常规 `有错` 至少 1 项能力类（可叠加执行类），其余四类传 `[]`；非空解析写在小问层并覆盖全部考点（不要在 `results[]` 项内写 `analysis_md`）。
 
 **首次批改**：调用 `prep round grade <id>` 一次提交全卷全部小问与考点，正常提交核对 `state`、`graded_parts`、`view_page` 与 `root_updated` 后，用 2–3 句直白汉语向学习者汇报结论、错因与下一步。若报错明确已提交但写页失败，先排除障碍，用 `prep round show <id> --for-grade` 核对已批改状态与实际判定，再用 `prep round show <id> --html` 重建历史页并核对 `root_updated`（无需重交批改）。
 
