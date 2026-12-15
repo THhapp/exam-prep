@@ -139,19 +139,14 @@ for(const a of all('nav a'))a.onclick=()=>{
  if(pick){pick.value='';filter()}
  if(innerWidth<768&&menu)menu.open=false
 };
+function anchorId(a){
+ try{return decodeURIComponent(a.hash.slice(1))}catch{return a.hash.slice(1)}
+}
 function locate(){
  const q=all('article:not(.skip)').find(a=>a.getBoundingClientRect().bottom>145);
- for(const a of all('nav a:not(.sub)'))a.classList.toggle('active',!!q&&a.hash==='#'+q.id)
+ for(const a of all('nav a:not(.sub)'))a.classList.toggle('active',!!q&&anchorId(a)===q.id)
 }
 addEventListener('scroll',locate);locate();
-for(const link of all('a.repeat')){
- const hit=document.querySelector(link.hash);
- if(!hit)continue;
- const copy=hit.cloneNode(true);
- copy.removeAttribute('id');
- if(copy.firstChild)copy.firstChild.alt=link.textContent;
- link.replaceWith(copy)
-}
 for(const b of all('.figure'))b.onclick=()=>{
  const img=b.querySelector('img');
  if(!img)return;
@@ -160,6 +155,7 @@ for(const b of all('.figure'))b.onclick=()=>{
 };
 zoom.querySelector('button').onclick=()=>zoom.close();
 zoom.addEventListener('click',e=>{if(e.target===zoom)zoom.close()});
+if(!$('article'))$('#print').hidden=true;
 $('#print').onclick=()=>window.print();
 let folded=[];
 onbeforeprint=()=>{folded=all('article details:not([open])');folded.forEach(d=>d.open=true)};
