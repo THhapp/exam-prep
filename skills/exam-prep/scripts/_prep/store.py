@@ -267,17 +267,24 @@ def db_session(course):
 
 
 @contextlib.contextmanager
-def write_tx(conn):
-    """极简写事务：BEGIN IMMEDIATE 获取写锁，正常退出提交，任意 BaseException 回滚并重抛。"""
+def write_tx(conn, on_error=None):
+    """极简写事务：BEGIN IMMEDIATE 获取写锁，正常退出提交；正文或 commit() 阶段的任意 BaseException
+    都先经 on_error(in_tx) 清理（True=仍持锁在事务内；False=SQLite 已自动回滚释放锁），再回滚并重抛。"""
     conn.execute("BEGIN IMMEDIATE")
     try:
-        yield conn
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    else:
+        yield
         conn.commit()
+    except BaseException:
+        was_in_tx = conn.in_transaction
+        try:
+            if on_error is not None and was_in_tx:
+                on_error(True)
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+        if on_error is not None and not was_in_tx:
+            on_error(False)
+        raise
 
 
 def close_open_dbs():
@@ -342,6 +349,30 @@ def _cleanup_assets(created):
     for p in created:
         with contextlib.suppress(OSError):
             p.unlink()
+
+
+def cleanup_unreferenced_assets(conn, created):
+    """SQLite 已自动回滚释放写锁时的清理：重取写锁，仅删除 created 中当前无人引用的附件。"""
+    if not created:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        referenced = set()
+        for row in conn.execute("SELECT paper_json FROM rounds"):
+            for q in json.loads(row[0]).get("questions", []):
+                referenced.update(q.get("images", []))
+        for row in conn.execute("SELECT answer_refs_json FROM grades"):
+            referenced.update(json.loads(row[0]))
+        for p in created:
+            if p.name not in referenced:
+                with contextlib.suppress(OSError):
+                    p.unlink()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    else:
+        conn.commit()
 
 
 def store_asset(paths, raw, where="图片", created=None):

@@ -792,6 +792,7 @@ class HtmlTests(PrepTestCase):
             r"|\$5|\$10|",
             "|$|x|$|$|y|$|",
             "|$5|10$|",
+            "|$5|$|x|$|",
         ])
         payload2 = simple_paper(
             "R13 金额轮",
@@ -807,7 +808,7 @@ class HtmlTests(PrepTestCase):
         tbody2 = tbl2.find(tag="tbody")
         self.assertIsNotNone(tbody2)
         rows2 = tbody2.find_all(tag="tr")
-        self.assertEqual(len(rows2), 6, "R13 amounts: body row count")
+        self.assertEqual(len(rows2), 7, "R13 amounts: body row count")
 
         def row_cells(index):
             tds = rows2[index].find_all(tag="td")
@@ -852,6 +853,15 @@ class HtmlTests(PrepTestCase):
         self.assertEqual(len(tds), 1, "R13 amounts |$5|10$| must remain a single formula cell")
         self.assertEqual(len(maths[0]), 1)
         self.assertEqual(maths[0][0].text().strip(), "5|10")
+
+        # |$5|$|x|$| -> literal amount cell then one absolute-value formula cell
+        tds, maths = row_cells(6)
+        self.assertEqual(len(tds), 2, "R13 amounts |$5|$|x|$| must split into 2 cells")
+        self.assertEqual(tds[0].text().strip(), "$5")
+        self.assertEqual(len(maths[0]), 0, "R13 amounts |$5|$|x|$| cell 1 must have 0 math nodes")
+        self.assertEqual(len(maths[1]), 1,
+                         "R13 amounts |$5|$|x|$| cell 2 must hold exactly one math node")
+        self.assertEqual(maths[1][0].text().strip(), "|x|")
 
     # ------------------------------------------------------------------
     # R14

@@ -119,8 +119,9 @@ def _dollar_looks_cross_cell(s, i, close):
     pre = inner.split("|", 1)[0].strip()
     if not _AMOUNT_TEXT.fullmatch(pre):
         return False
-    if s[close - 1] == "|" and close + 1 < n \
-            and not (s[close + 1].isspace() or s[close + 1] in _CLOSE_PUNCT):
+    if s[close - 1] == "|" and (
+            (close + 1 < n and not (s[close + 1].isspace() or s[close + 1] in _CLOSE_PUNCT))
+            or re.match(r"\$\|[^$\n]+\|\$", s[close:])):
         return True
     k = close + 1
     while k < n and s[k] != "|":
