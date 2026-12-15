@@ -1375,7 +1375,8 @@ class CliTests(PrepTestCase):
         self.assertTrue(self.view_page(r1, c1).is_file())
         self.assertEqual(html_text(self.view_page(r1, c1)).count("R1_ANSWER_MARKER") >= 1, True)
         dom_fb = parse_html(txt)
-        self.assertIsNotNone(find_by_id(dom_fb, "filter-select"))
+        self.assertIsNotNone(find_by_id(dom_fb, "filter-bar"))
+        self.assertIsNone(find_by_id(dom_fb, "filter-select"))
         self.assertIsNotNone(find_by_id(dom_fb, "switcher"))
 
         # Part 2: failed root render after withdrawing the only active round -> no-arg show --html.
@@ -1426,7 +1427,9 @@ class CliTests(PrepTestCase):
         """A12: --out refuses raw/, 练习.html, prep.db, views/ (+ equivalents); --html/--out exclusive; legal path works."""
         c = self.new_course("a12")
         [pid] = self.add_points([point_spec("导出保护考点")], course=c)
-        self.course_set({"plan_md": "PLAN_MD_A12 计划正文"}, course=c)
+        self.course_set({"exam_notes": "PLAN_MD_A12 计划正文"}, course=c)
+        outline_path = c / "备考纲要.md"
+        self.assertTrue(outline_path.is_file(), "exam_notes must auto-create 备考纲要.md")
         rid, _, _ = self.draft_and_publish(simple_paper("A12 轮", [
             part("q1.1", [pt_ref(pid, main=True)], prompt="导出设问",
                  answer="STD_A12", rubric="RUB_A12"),
@@ -1444,7 +1447,7 @@ class CliTests(PrepTestCase):
         view1 = self.view_page(rid, c)
         self.assertTrue(raw_file.is_file() and root.is_file() and db.is_file() and view1.is_file())
 
-        protected_files = [raw_file, root, db, view1]
+        protected_files = [raw_file, root, db, view1, outline_path]
         hashes_before = {p: sha256_file(p) for p in protected_files}
         raw_tree_before = tree_hashes(raw_dir)
         views_tree_before = tree_hashes(c / "_agent" / "prep" / "views")
@@ -1455,26 +1458,31 @@ class CliTests(PrepTestCase):
 
         targets = [
             ("raw/x.md", "points"),
-            ("./raw/../raw/x.md", "plan"),
+            ("./raw/../raw/x.md", "outline"),
             (raw_file.as_posix(), "feedback"),
             ("raw/new_file.md", "points"),
             ("练习.html", "points"),
-            ("./练习.html", "plan"),
+            ("./练习.html", "outline"),
             (root.as_posix(), "feedback"),
+            ("考点.md", "points"),
+            ("./考点.md", "outline"),
+            ("备考纲要.md", "points"),
+            ("./备考纲要.md", "outline"),
+            (outline_path.as_posix(), "feedback"),
             ("_agent/prep/prep.db", "points"),
-            (db.as_posix(), "plan"),
+            (db.as_posix(), "outline"),
             ("_agent/prep/views/r1.html", "feedback"),
             ("_agent/prep/views/../views/r1.html", "points"),
-            (view1.as_posix(), "plan"),
+            (view1.as_posix(), "outline"),
             ("_agent/prep/views/new_page.html", "points"),
-            ("_agent/prep/assets/new_asset.bin", "plan"),
+            ("_agent/prep/assets/new_asset.bin", "outline"),
         ]
         for target, kind in targets:
             with self.subTest(export=kind, target=target):
                 if kind == "points":
                     args = ["export", "points", "--out", target]
-                elif kind == "plan":
-                    args = ["export", "plan", "--out", target]
+                elif kind == "outline":
+                    args = ["export", "outline", "--out", target]
                 else:
                     args = ["export", "feedback", "--round", str(rid), "--out", target]
                 r = self.run_cli(*args, course=c, cwd=c)
@@ -1503,7 +1511,7 @@ class CliTests(PrepTestCase):
         legal_dir.mkdir()
         legal_cases = [
             (["export", "points", "--out", str(legal_dir / "points.md")], legal_dir / "points.md"),
-            (["export", "plan", "--out", str(legal_dir / "plan.md")], legal_dir / "plan.md"),
+            (["export", "outline", "--out", str(legal_dir / "outline.md")], legal_dir / "outline.md"),
             (["export", "feedback", "--round", str(rid), "--out", str(legal_dir / "feedback.md")],
              legal_dir / "feedback.md"),
             (["export", "mistakes", "--out", str(legal_dir / "mistakes.md")], legal_dir / "mistakes.md"),
@@ -1513,7 +1521,7 @@ class CliTests(PrepTestCase):
             self.assertTrue(out_path.is_file(), f"legal export not written: {out_path}")
             self.assertGreater(out_path.stat().st_size, 0, f"legal export empty: {out_path}")
         self.assertIn("导出保护考点", (legal_dir / "points.md").read_text(encoding="utf-8"))
-        self.assertIn("PLAN_MD_A12", (legal_dir / "plan.md").read_text(encoding="utf-8"))
+        self.assertIn("PLAN_MD_A12", (legal_dir / "outline.md").read_text(encoding="utf-8"))
 
         # Protected files still intact after legal exports.
         for p, h in hashes_before.items():
@@ -1527,8 +1535,7 @@ class CliTests(PrepTestCase):
         c = self.new_course("a13", course_name="规模课程 408")
         notes = "头部考情说明。" + ("客观考情条目。" * 160) + " EXAM_NOTES_TAIL_MARKER_ZZZ"
         prefs = [f"偏好短句第{i}条" for i in range(1, 9)]
-        plan = "第1周 基础\n" + ("周计划安排。" * 120) + " PLAN_TAIL_MARKER_YYY"
-        self.course_set({"exam_notes": notes, "preferences": prefs, "plan_md": plan}, course=c)
+        focus = "第1周 基础\n" + ("周计划安排。" * 120) + " PLAN_TAIL_MARKER_YYY"
 
         chapters = [f"第{i}章 章节{i}" for i in range(1, 7)]
         weights = [3, 2, 1]
@@ -1549,6 +1556,13 @@ class CliTests(PrepTestCase):
         self.assertEqual(len(ids), 60)
         self.assertEqual(len(set(ids)), 60)
         tail_pid = ids[53]  # 54th point: last 考内 point
+        roadmap = [{
+            "chapter": "第6章 章节6",
+            "title": "第1周 基础",
+            "point_ids": [ids[0], ids[1], tail_pid],
+            "focus": focus,
+        }]
+        self.course_set({"exam_notes": notes, "preferences": prefs, "roadmap": roadmap}, course=c)
 
         # Verify derived expectations from the 60 specs.
         expected_weight = {w: {"passed": 0, "total": 0} for w in ("3", "2", "1")}
@@ -1593,7 +1607,18 @@ class CliTests(PrepTestCase):
         self.assertEqual(course_info["exam_date"], "2026-12-20")
         self.assertEqual(course_info["exam_notes"], notes)
         self.assertEqual(course_info["preferences"], prefs)
-        self.assertIs(course_info["has_plan"], True)
+        self.assertIs(course_info["has_roadmap"], True)
+        self.assertNotIn("has_plan", course_info)
+        st_roadmap = st["roadmap"]
+        self.assertEqual(len(st_roadmap), 1)
+        self.assertEqual(st_roadmap[0]["label"], "R1")
+        self.assertEqual(st_roadmap[0]["chapter"], "第6章 章节6")
+        self.assertEqual(st_roadmap[0]["title"], "第1周 基础")
+        self.assertEqual(st_roadmap[0]["focus"], focus)
+        self.assertEqual(st_roadmap[0]["point_ids"], [ids[0], ids[1], tail_pid])
+        self.assertEqual(st_roadmap[0]["progress"],
+                         {"passed": 0, "preliminary": 0, "retest": 0, "untested": 3, "total": 3})
+        self.assertIs(st["has_study_plan_file"], False)
 
         cov = st["coverage"]
         self.assertEqual(cov["passed"], 0)
@@ -1639,11 +1664,13 @@ class CliTests(PrepTestCase):
         self.assertEqual(cs["name"], "规模课程 408")
         self.assertEqual(cs["exam_notes"], notes)
         self.assertEqual(cs["preferences"], prefs)
-        self.assertEqual(cs["plan_md"], plan)
+        self.assertEqual(cs["roadmap"], roadmap)
+        self.assertNotIn("plan_md", cs)
         self.assertIn("updated_at", cs)
         ctext = self.ok("course", "show", course=c).stdout
         self.assertIn("EXAM_NOTES_TAIL_MARKER_ZZZ", ctext)
         self.assertIn("PLAN_TAIL_MARKER_YYY", ctext)
+        self.assertIn("第1周 基础", ctext)
         for pref in prefs:
             self.assertIn(pref, ctext)
 
@@ -1702,6 +1729,7 @@ class CliTests(PrepTestCase):
             if k.upper() not in ("PYTHONUTF8", "PYTHONIOENCODING")
         }
         env["PYTHONIOENCODING"] = "gbk"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         notes = "非 GBK 字符必须保持 UTF-8 JSON：✓ → ∑"
 
         def run_raw(*args, obj=None):
@@ -1958,6 +1986,7 @@ class CliTests(PrepTestCase):
         base_env = os.environ.copy()
         base_env["PYTHONUTF8"] = "1"
         base_env["PYTHONIOENCODING"] = "utf-8"
+        base_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         def run(flags, env, cwd):
             cmd = [sys.executable, *flags, str(PREP_SCRIPT), "guide", "--json"]
@@ -1970,7 +1999,7 @@ class CliTests(PrepTestCase):
         # (a) -P with PYTHONPATH listing hostile cwd before the scripts dir.
         env_a = dict(base_env)
         env_a["PYTHONPATH"] = os.pathsep.join([str(hostile), str(scripts_dir)])
-        cmd, proc = run(["-P"], env_a, hostile)
+        cmd, proc = run(["-P", "-B"], env_a, hostile)
         self.assertEqual(
             proc.returncode, 0,
             f"prep entry hijacked under -P+PYTHONPATH\ncmd={cmd}\n"
@@ -1981,7 +2010,7 @@ class CliTests(PrepTestCase):
         self.assertEqual(data_a.get("phase"), "all")
 
         # (b) -I (isolated mode: ignores PYTHON* env and drops cwd from sys.path) from hostile cwd.
-        cmd, proc = run(["-I"], base_env, hostile)
+        cmd, proc = run(["-I", "-B"], base_env, hostile)
         self.assertEqual(
             proc.returncode, 0,
             f"prep entry hijacked under -I\ncmd={cmd}\n"
@@ -2573,10 +2602,10 @@ class CliTests(PrepTestCase):
     # R17
     # ------------------------------------------------------------------
     def test_R17_auto_points_and_plan_md_sync_and_out_guard(self):
-        """R17: point import/course set/clue add/grade auto-sync 考点.md/计划.md; --out protects both."""
+        """R17: point import/course set/clue add/grade auto-sync 考点.md/备考纲要.md; --out protects both."""
         c = self.new_course("r17", course_name="自动同步课程", exam_date="2026-12-20")
         points_md_path = c / "考点.md"
-        plan_md_path = c / "计划.md"
+        outline_md_path = c / "备考纲要.md"
         p_pass, p_prelim, p_retest, _p_na, _p_known = self.add_points([
             point_spec("已过考点", chapter="第1章 基础", code="1.1", weight=2,
                        criteria="能独立完成「已过考点」\n并给出可验证结果。"),
@@ -2587,44 +2616,60 @@ class CliTests(PrepTestCase):
         ], course=c)
         self.assertTrue(points_md_path.is_file(), "point import must auto-generate 考点.md")
         md = points_md_path.read_text(encoding="utf-8")
-        self.assertIn("自动同步课程 · 考点", md)
-        self.assertIsNone(re.search(r"^\s*\|.*\|\s*$", md, flags=re.M),
-                          "考点.md must not contain wide tables")
-        self.assertNotRegex(md, r"^\s*\|?\s*:?-{3,}")
-        self.assertIn("考内总计 3 · 已过 0 · 初步过 0 · 待复测 0 · 未测 3", md)
+        self.assertIn("# 自动同步课程 · 考点", md)
+        self.assertIn("> 考内总计 3 · 已过 0 · 初步过 0 · 待复测 0 · 未测 3 · 目标考试日：2026-12-20", md)
         self.assertIn("## 第1章 基础（已过 0 / 考内 3）", md)
         self.assertIn("## 第2章 扩展（已过 0 / 考内 0）", md)
-        self.assertIn("- [ ] **1.1 已过考点**", md)
-        self.assertIn("  > 能独立完成「已过考点」 并给出可验证结果。", md)
-        self.assertNotIn("能独立完成「已过考点」\n", md,
-                         "criteria newlines must be collapsed to a single line")
-        self.assertIn("~~**不考考点**~~ · 不考（超纲不考）", md)
-        self.assertIn("~~**了解考点**~~ · 了解（仅需了解）", md)
+        self.assertIn("| 编号 | 考点 | 状态 | 权重 |", md)
+        self.assertIn("| --- | --- | --- | --- |", md)
+        self.assertIn("| 1.1 | 已过考点 | 未测 | 2 |", md)
+        self.assertIn("| 1.2 | 初步考点 | 未测 | 3 |", md)
+        self.assertIn("| 1.3 | 复测考点 | 未测 | 2 |", md)
+        # v0.4: 考点.md never renders criteria content nor old indented "> criteria" quote blocks.
+        self.assertNotIn("能独立完成「已过考点」", md)
+        for line in md.splitlines():
+            if line.lstrip().startswith(">"):
+                self.assertTrue(line.startswith("> 考内总计 "),
+                                f"unexpected blockquote line in 考点.md: {line!r}")
+        self.assertIn("**非考内条目**", md)
+        self.assertIn("| 编号 | 考点 | 范围 | 说明 |", md)
+        self.assertIn("| — | ~~不考考点~~ | 不考 | 超纲不考 |", md)
+        self.assertIn("| — | ~~了解考点~~ | 了解 | 仅需了解 |", md)
 
-        # course set + clue add auto-create/update 计划.md.
+        # course set roadmap + exam notes + preferences auto-creates 备考纲要.md; preferences are not rendered.
+        roadmap = [{
+            "chapter": "第1章 基础", "title": "基础轮",
+            "point_ids": [p_pass, p_prelim, p_retest], "focus": "打基础",
+        }]
         self.course_set({
-            "plan_md": "PLAN_R17 第1周复习计划",
+            "roadmap": roadmap,
             "exam_notes": "NOTES_R17 闭卷笔试",
             "preferences": ["PREF_R17 每次三问"],
         }, course=c)
-        self.assertTrue(plan_md_path.is_file(), "course set must auto-generate 计划.md")
-        plan = plan_md_path.read_text(encoding="utf-8")
-        self.assertIn("自动同步课程 · 计划与考情", plan)
-        self.assertIn("## 复习计划", plan)
-        self.assertIn("PLAN_R17 第1周复习计划", plan)
+        self.assertTrue(outline_md_path.is_file(), "course set must auto-generate 备考纲要.md")
+        plan = outline_md_path.read_text(encoding="utf-8")
+        self.assertIn("# 自动同步课程 · 备考纲要", plan)
         self.assertIn("## 考情与口径", plan)
         self.assertIn("NOTES_R17 闭卷笔试", plan)
-        self.assertIn("## 练习偏好", plan)
-        self.assertIn("- PREF_R17 每次三问", plan)
+        self.assertIn("## 轮次预安排", plan)
+        self.assertIn("| 序 | 章节 | 轮次主题 | 目标考点 | 题型侧重 | 当前进度 |", plan)
+        self.assertIn("| --- | --- | --- | --- | --- | --- |", plan)
+        self.assertIn("| R1 | 第1章 基础 | 基础轮 | 1.1、1.2、1.3 | 打基础 | 0/3 未测 |", plan)
+        self.assertNotIn("练习偏好", plan)
+        self.assertNotIn("PREF_R17 每次三问", plan)
 
         [cid] = self.clue_add([
             {"content": "CLUE_R17 范围待确认", "chapter": "第1章 基础", "source": "课堂"},
         ], course=c)
-        plan = plan_md_path.read_text(encoding="utf-8")
-        self.assertIn("## 待处理线索", plan)
-        self.assertIn("- [第1章 基础] CLUE_R17 范围待确认（来源：课堂）", plan)
+        plan = outline_md_path.read_text(encoding="utf-8")
+        self.assertIn("## 待补疑点", plan)
+        self.assertIn("| 章节 | 疑点 | 来源 |", plan)
+        self.assertIn("| --- | --- | --- |", plan)
+        self.assertIn("| 第1章 基础 | CLUE_R17 范围待确认 | 课堂 |", plan)
+        self.assertNotIn("## 待处理线索", plan)
+        self.assertNotIn("## 复习计划", plan)
 
-        # round grade refreshes 考点.md in realtime: [x] / 初步过 / 待复测（错因：...）.
+        # round grade refreshes 考点.md in realtime: ✅ 已过 / 初步过（核心二验） / 待复测（原理）.
         payload = simple_paper("R17 同步轮", [
             part("q1.1", [pt_ref(p_pass, main=True)], prompt="R17 已过", answer="A1", rubric="R1"),
             part("q1.2", [pt_ref(p_prelim, main=True)], prompt="R17 初步", answer="A2", rubric="R2"),
@@ -2637,31 +2682,32 @@ class CliTests(PrepTestCase):
             gpart("q1.3", [res(p_retest, "有错", ["原理"])], answer_text="作答三", analysis_md="解析三"),
         ], course=c)
         md = points_md_path.read_text(encoding="utf-8")
-        self.assertIn("考内总计 3 · 已过 1 · 初步过 1 · 待复测 1 · 未测 0", md)
+        self.assertIn("> 考内总计 3 · 已过 1 · 初步过 1 · 待复测 1 · 未测 0 · 目标考试日：2026-12-20", md)
         self.assertIn("## 第1章 基础（已过 1 / 考内 3）", md)
-        self.assertIn("- [x] **1.1 已过考点** · 已过 · 权重 2", md)
-        self.assertIn("- [ ] **1.2 初步考点** · 初步过（核心二验）· 权重 3", md)
-        self.assertIn("- [ ] **1.3 复测考点** · 待复测（错因：原理）· 权重 2", md)
-        self.assertIsNone(re.search(r"^\s*\|.*\|\s*$", md, flags=re.M),
-                          "考点.md must stay table-free after grade")
+        self.assertIn("| 1.1 | 已过考点 | ✅ 已过 | 2 |", md)
+        self.assertIn("| 1.2 | 初步考点 | 初步过（核心二验） | 3 |", md)
+        self.assertIn("| 1.3 | 复测考点 | 待复测（原理） | 2 |", md)
+        plan = outline_md_path.read_text(encoding="utf-8")
+        self.assertIn("| R1 | 第1章 基础 | 基础轮 | 1.1、1.2、1.3 | 打基础 | 1/3（1 待复测 · 1 初步过） |", plan)
 
-        # clue resolve removes the clue from 计划.md.
+        # clue resolve removes the clue from 备考纲要.md.
         self.clue_resolve([{"id": cid, "resolution": "已确认范围"}], course=c)
-        plan = plan_md_path.read_text(encoding="utf-8")
+        plan = outline_md_path.read_text(encoding="utf-8")
         self.assertNotIn("CLUE_R17 范围待确认", plan)
-        self.assertNotIn("## 待处理线索", plan)
-        self.assertIn("PLAN_R17 第1周复习计划", plan)
+        self.assertNotIn("## 待补疑点", plan)
+        self.assertIn("NOTES_R17 闭卷笔试", plan)
+        self.assertNotIn("练习偏好", plan)
 
-        # --out protection: both 考点.md and 计划.md (and ./ variants) rejected, hashes unchanged.
+        # --out protection: both 考点.md and 备考纲要.md (and ./ variants) rejected, hashes unchanged.
         protected = {
             points_md_path: sha256_file(points_md_path),
-            plan_md_path: sha256_file(plan_md_path),
+            outline_md_path: sha256_file(outline_md_path),
         }
         for args in (
             ["export", "points", "--out", "考点.md"],
             ["export", "points", "--out", "./考点.md"],
-            ["export", "plan", "--out", "计划.md"],
-            ["export", "plan", "--out", "./计划.md"],
+            ["export", "outline", "--out", "备考纲要.md"],
+            ["export", "outline", "--out", "./备考纲要.md"],
         ):
             with self.subTest(args=args):
                 r = self.expect_fail(*args, course=c, cwd=c)
@@ -2675,7 +2721,7 @@ class CliTests(PrepTestCase):
         root_page = self.root_page(c)
         db_file = db_path(c)
         view_file = self.view_page(rid, c)
-        protected_paths = [points_md_path, plan_md_path, root_page, db_file, view_file]
+        protected_paths = [points_md_path, outline_md_path, root_page, db_file, view_file]
         hashes_before = {p: sha256_file(p) for p in protected_paths}
         root_entries_before = sorted(p.name for p in c.iterdir())
         ext, dev = "\\\\?\\", "\\\\.\\"
@@ -2684,16 +2730,21 @@ class CliTests(PrepTestCase):
             ("ext-prep-db-root", ext + str(c / "prep.db")),
             ("ext-root", ext + str(root_page)),
             ("ext-points", ext + str(points_md_path)),
+            ("ext-outline", ext + str(outline_md_path)),
             ("dev-root", dev + str(root_page)),
             ("trailing-dot", "考点.md."),
             ("trailing-space", "考点.md "),
+            ("trailing-dot-outline", "备考纲要.md."),
+            ("trailing-space-outline", "备考纲要.md "),
             ("ads-points", "考点.md:stream"),
+            ("ads-outline", "备考纲要.md:stream"),
             ("ads-db", "prep.db::$DATA"),
             ("ads-db-rel", "_agent/prep/prep.db::$DATA"),
             ("case-root", "练习.HTML"),
             ("dotdot-rel", "sub/../考点.md"),
+            ("dotdot-outline", "sub/../备考纲要.md"),
             ("abs-points", str(points_md_path)),
-            ("abs-plan", str(plan_md_path)),
+            ("abs-outline", str(outline_md_path)),
             ("abs-db", str(db_file)),
             ("abs-root", str(root_page)),
         ]
@@ -2709,7 +2760,8 @@ class CliTests(PrepTestCase):
                                  f"bypass {label} created or removed a course-root entry")
         hl_dir = self.tmp / "r17_hardlinks"
         hl_dir.mkdir()
-        for label, src in (("hl-points", points_md_path), ("hl-db", db_file), ("hl-root", root_page)):
+        for label, src in (("hl-points", points_md_path), ("hl-outline", outline_md_path),
+                           ("hl-db", db_file), ("hl-root", root_page)):
             link = hl_dir / f"{label}_{src.name}"
             try:
                 os.link(src, link)
@@ -2729,67 +2781,78 @@ class CliTests(PrepTestCase):
             "criteria": "验收\r标准\u2028续行",
         }], course=c)
         md = points_md_path.read_text(encoding="utf-8")
-        self.assertIn("复测 考点 甲", md, "bare CR/U+2028 in point name must be flattened to one line")
-        self.assertIn("  > 验收 标准 续行", md, "bare CR/U+2028 in criteria must be flattened")
+        self.assertIn("| 1.3 | 复测 考点 甲 | 待复测（原理） | 2 |", md,
+                      "bare CR/U+2028 in point name must flatten to one table cell")
+        self.assertNotIn("验收 标准 续行", md, "criteria must never be rendered into 考点.md")
+        self.assertNotIn("\r", md)
+        self.assertNotIn(chr(0x2028), md)
         self.assertIsNone(re.search(r"^\s*- \[x\].*复测", md, flags=re.M),
                           "bare CR/U+2028 in point name forged a checked line")
         [inject_cid] = self.clue_add([
             {"content": "线索\r注入\u2028- [x] 伪造已过", "chapter": "第1章 基础"},
         ], course=c)
-        plan = plan_md_path.read_text(encoding="utf-8")
-        self.assertIn("- [第1章 基础] 线索 注入 - [x] 伪造已过", plan)
+        plan = outline_md_path.read_text(encoding="utf-8")
+        self.assertIn("| 第1章 基础 | 线索 注入 - [x] 伪造已过 | — |", plan)
+        self.assertNotIn("\r", plan)
+        self.assertNotIn(chr(0x2028), plan)
         self.assertIsNone(re.search(r"^\s*- \[x\]", plan, flags=re.M),
-                          "bare CR/U+2028 in clue content forged a checked line in 计划.md")
+                          "bare CR/U+2028 in clue content forged a checked line in 备考纲要.md")
         self.clue_resolve([{"id": inject_cid, "resolution": "注入回归测试清理"}], course=c)
 
-        # --- nested ATX headings in 计划.md are downgraded; fenced code and < > are untouched ---
-        nested_plan = ("# 一级标题\n\n正文 $a < b$ 与 `code <tag>`\n\n```text\n# 代码内注释\n```\n\n"
-                       "## 二级标题")
-        nested_notes = "# 考情一级\n\n~~~\n# 波浪注释\n~~~\n\n### 考情三级"
-        self.course_set({"plan_md": nested_plan, "exam_notes": nested_notes}, course=c)
-        plan = plan_md_path.read_text(encoding="utf-8")
+        # --- nested ATX headings in 备考纲要.md 考情 are downgraded; fenced code and < > are untouched ---
+        nested_notes = ("# 一级标题\n\n正文 $a < b$ 与 `code <tag>`\n\n```text\n# 代码内注释\n```\n\n"
+                        "## 二级标题\n\n~~~\n# 波浪注释\n~~~\n\n### 考情三级")
+        self.course_set({"exam_notes": nested_notes}, course=c)
+        plan = outline_md_path.read_text(encoding="utf-8")
         self.assertIn("\n### 一级标题\n", plan)
         self.assertIn("\n#### 二级标题\n", plan)
-        self.assertIn("\n# 代码内注释\n", plan, "heading-like line inside ``` fence must not be shifted")
-        self.assertIn("正文 $a < b$ 与 `code <tag>`", plan, "plan markdown must not escape < or >")
-        self.assertNotIn("&lt;", plan)
-        self.assertIn("\n### 考情一级\n", plan)
         self.assertIn("\n##### 考情三级\n", plan)
+        self.assertIn("\n# 代码内注释\n", plan, "heading-like line inside ``` fence must not be shifted")
         self.assertIn("\n# 波浪注释\n", plan, "heading-like line inside ~~~ fence must not be shifted")
+        self.assertIn("正文 $a < b$ 与 `code <tag>`", plan, "exam notes markdown must not escape < or >")
+        self.assertNotIn("&lt;", plan)
 
-        # --- course set touching only plan_md must not rewrite 考点.md (even when it is a busy directory) ---
+        # --- course set touching only preferences must not rewrite 考点.md / 备考纲要.md (busy directories) ---
         points_md_path.unlink()
         points_md_path.mkdir()
         (points_md_path / "sentinel.txt").write_text("BUSY", encoding="utf-8")
+        outline_md_path.unlink()
+        outline_md_path.mkdir()
+        (outline_md_path / "sentinel.txt").write_text("BUSY", encoding="utf-8")
         try:
-            cs = self.course_set({"plan_md": "PLAN_R17_ONLY 仅更新计划"}, course=c)
-            self.assertEqual(cs["course"]["plan_md"], "PLAN_R17_ONLY 仅更新计划")
-            self.assertIn("PLAN_R17_ONLY 仅更新计划", plan_md_path.read_text(encoding="utf-8"))
-            self.assertTrue(points_md_path.is_dir(), "course set must not rewrite 考点.md for plan-only change")
+            cs = self.course_set({"preferences": ["PREF_R17_ONLY 仅更新偏好"]}, course=c)
+            self.assertEqual(cs["course"]["preferences"], ["PREF_R17_ONLY 仅更新偏好"])
+            self.assertTrue(points_md_path.is_dir(),
+                            "course set must not rewrite 考点.md for preferences-only change")
+            self.assertTrue(outline_md_path.is_dir(),
+                            "course set must not rewrite 备考纲要.md for preferences-only change")
         finally:
             (points_md_path / "sentinel.txt").unlink()
             points_md_path.rmdir()
+            (outline_md_path / "sentinel.txt").unlink()
+            outline_md_path.rmdir()
 
-        # --- point update / split (linked clue triggers 计划.md) / delete auto-sync ---
+        # --- point update / split (linked clue triggers 备考纲要.md) / delete auto-sync ---
         self.update_points([{"id": p_prelim, "name": "初步考点改名"}], course=c)
         md = points_md_path.read_text(encoding="utf-8")
-        self.assertIn("初步考点改名", md)
+        self.assertIn("| 1.2 | 初步考点改名 | 初步过（核心二验） | 3 |", md)
         self.assertNotIn("**1.2 初步考点**", md)
+        self.assertTrue(outline_md_path.is_file(), "point update with roadmap must restore 备考纲要.md")
 
         self.clue_add([
             {"content": "SPLIT_CLUE 关联线索", "chapter": "第2章 扩展", "point_id": _p_known},
         ], course=c)
-        plan_md_path.unlink()
+        outline_md_path.unlink()
         split_data = self.split_point(_p_known, [
             {"name": "了解子点甲", "criteria": "原子点验收甲"},
             {"name": "了解子点乙", "criteria": "原子点验收乙"},
         ], course=c)
         child_a, child_b = norm_ids(split_data["children"])
-        self.assertTrue(plan_md_path.is_file(), "split with linked clue must auto-sync 计划.md")
-        self.assertIn("SPLIT_CLUE 关联线索", plan_md_path.read_text(encoding="utf-8"))
+        self.assertTrue(outline_md_path.is_file(), "split with linked clue must auto-sync 备考纲要.md")
+        self.assertIn("SPLIT_CLUE 关联线索", outline_md_path.read_text(encoding="utf-8"))
         md = points_md_path.read_text(encoding="utf-8")
-        self.assertIn("了解子点甲", md)
-        self.assertIn("了解子点乙", md)
+        self.assertIn("~~了解子点甲~~", md)
+        self.assertIn("~~了解子点乙~~", md)
         self.ok_json("point", "delete", str(child_b), course=c)
         md = points_md_path.read_text(encoding="utf-8")
         self.assertNotIn("了解子点乙", md)
@@ -2800,42 +2863,48 @@ class CliTests(PrepTestCase):
         self.assertGreaterEqual(mk.get("count", 0), 1, f"expected at least one mistake item: {mk!r}")
         mistakes_path = c / "_agent" / "prep" / "views" / "mistakes.html"
         self.assertTrue(mistakes_path.is_file())
+        mistakes_before = sha256_file(mistakes_path)
         self.ok_json("sync", "--all-views", course=c)  # bring history views up to date before snapshotting
+        self.assertEqual(sha256_file(mistakes_path), mistakes_before,
+                         "sync --all-views must not rewrite views/mistakes.html")
         snap_before = self.snapshot(c)
         points_before = points_md_path.read_text(encoding="utf-8")
-        plan_before = plan_md_path.read_text(encoding="utf-8")
+        outline_before = outline_md_path.read_text(encoding="utf-8")
         root_before = root_page.read_text(encoding="utf-8")
         view_before = view_file.read_text(encoding="utf-8")
 
-        for p in (points_md_path, plan_md_path, root_page, view_file):
+        for p in (points_md_path, outline_md_path, root_page, view_file):
             p.unlink()
         synced = self.ok_json("sync", course=c)
         self.assertEqual(synced.get("root_page"), "练习.html")
         self.assertTrue(synced.get("points_md"))
-        self.assertTrue(synced.get("plan_md"))
+        self.assertTrue(synced.get("outline_md"))
+        self.assertNotIn("plan_md", synced)
         self.assertEqual(synced.get("views"), [])
         self.assertEqual(points_md_path.read_text(encoding="utf-8"), points_before)
-        self.assertEqual(plan_md_path.read_text(encoding="utf-8"), plan_before)
+        self.assertEqual(outline_md_path.read_text(encoding="utf-8"), outline_before)
         self.assertEqual(root_page.read_text(encoding="utf-8"), root_before)
         self.assertFalse(view_file.exists(), "prep sync without --all-views must not rebuild history views")
         self.assertEqual(self.snapshot(c), snap_before, "prep sync must not mutate DB")
 
-        for p in (points_md_path, plan_md_path, root_page):
+        for p in (points_md_path, outline_md_path, root_page):
             p.unlink()
         synced2 = self.ok_json("sync", "--all-views", course=c)
         self.assertEqual(synced2.get("root_page"), "练习.html")
         self.assertTrue(synced2.get("points_md"))
-        self.assertTrue(synced2.get("plan_md"))
+        self.assertTrue(synced2.get("outline_md"))
         self.assertEqual(norm_ids(synced2.get("views") or []), [rid])
         self.assertEqual(points_md_path.read_text(encoding="utf-8"), points_before)
-        self.assertEqual(plan_md_path.read_text(encoding="utf-8"), plan_before)
+        self.assertEqual(outline_md_path.read_text(encoding="utf-8"), outline_before)
         self.assertEqual(root_page.read_text(encoding="utf-8"), root_before)
         self.assertTrue(view_file.is_file())
         self.assertEqual(view_file.read_text(encoding="utf-8"), view_before)
         self.assertEqual(self.snapshot(c), snap_before, "prep sync --all-views must not mutate DB")
+        self.assertEqual(sha256_file(mistakes_path), mistakes_before,
+                         "sync --all-views must not rewrite existing views/mistakes.html")
         mistakes_txt = mistakes_path.read_text(encoding="utf-8")
         self.assertIn("R17 复测", mistakes_txt)
-        self.assertIn("错题汇总", mistakes_txt)
+        self.assertIn("错题本", mistakes_txt)
 
     # ------------------------------------------------------------------
     # R18
@@ -3045,10 +3114,10 @@ class CliTests(PrepTestCase):
         self.assertIn("R22 导入考点", pmd2.read_text(encoding="utf-8"))
         self.assertEqual(self.snapshot(c2), snap2, "prep sync must not mutate DB")
 
-        # (3) clue add with 计划.md as a directory.
+        # (3) clue add with 备考纲要.md as a directory.
         c3 = self.new_course("r22_clue")
-        plan3 = c3 / "计划.md"
-        plan3.mkdir()
+        outline3 = c3 / "备考纲要.md"
+        outline3.mkdir()
         r = self.run_cli("clue", "add", obj=[{"content": "R22 线索内容", "chapter": "第1章"}], course=c3)
         self.assertNotEqual(r.returncode, 0, fmt_cli(r))
         self.assertEqual(r.stdout, "", "failed post-commit sync must not print success JSON")
@@ -3057,31 +3126,461 @@ class CliTests(PrepTestCase):
         clues = self.db_query("SELECT * FROM clues", course=c3)
         self.assertEqual([row["content"] for row in clues], ["R22 线索内容"])
         self.assertEqual(list(c3.rglob(".prep-tmp-*")), [], "no .prep-tmp-* leftovers allowed")
-        plan3.rmdir()
+        outline3.rmdir()
         snap3 = self.snapshot(c3)
         self.ok_json("sync", course=c3)
-        self.assertTrue(plan3.is_file())
-        self.assertIn("R22 线索内容", plan3.read_text(encoding="utf-8"))
+        self.assertTrue(outline3.is_file())
+        outline3_txt = outline3.read_text(encoding="utf-8")
+        self.assertIn("R22 线索内容", outline3_txt)
+        self.assertIn("## 待补疑点", outline3_txt)
+        self.assertNotIn("练习偏好", outline3_txt)
         self.assertEqual(self.snapshot(c3), snap3, "prep sync must not mutate DB")
 
-        # (4) course set with 计划.md as a directory.
+        # (4) course set with 备考纲要.md as a directory.
         c4 = self.new_course("r22_course")
-        plan4 = c4 / "计划.md"
-        plan4.mkdir()
-        r = self.run_cli("course", "set", obj={"plan_md": "R22 新计划正文"}, course=c4)
+        outline4 = c4 / "备考纲要.md"
+        outline4.mkdir()
+        r = self.run_cli("course", "set", obj={"exam_notes": "R22 新考情正文"}, course=c4)
         self.assertNotEqual(r.returncode, 0, fmt_cli(r))
         self.assertEqual(r.stdout, "", "failed post-commit sync must not print success JSON")
         for needle in ("已提交", "prep sync"):
             self.assertIn(needle, r.stderr, fmt_cli(r))
-        self.assertEqual(self.course_show(course=c4)["course"]["plan_md"], "R22 新计划正文")
+        self.assertEqual(self.course_show(course=c4)["course"]["exam_notes"], "R22 新考情正文")
         self.assertEqual(list(c4.rglob(".prep-tmp-*")), [], "no .prep-tmp-* leftovers allowed")
-        plan4.rmdir()
+        outline4.rmdir()
         snap4 = self.snapshot(c4)
         self.ok_json("sync", course=c4)
-        self.assertTrue(plan4.is_file())
-        plan4_txt = plan4.read_text(encoding="utf-8")
-        self.assertIn("R22 新计划正文", plan4_txt)
-        self.assertIn("## 复习计划", plan4_txt)
+        self.assertTrue(outline4.is_file())
+        outline4_txt = outline4.read_text(encoding="utf-8")
+        self.assertIn("R22 新考情正文", outline4_txt)
+        self.assertIn("## 考情与口径", outline4_txt)
+        self.assertNotIn("复习计划", outline4_txt)
+        self.assertNotIn("练习偏好", outline4_txt)
         self.assertEqual(self.snapshot(c4), snap4, "prep sync must not mutate DB")
         guide = self.ok_json("guide", "grade", "--json", course=c4)
         self.assertIn("sync [--all-views]", guide.get("commands") or [])
+
+    # ------------------------------------------------------------------
+    # R23
+    # ------------------------------------------------------------------
+    def test_R23_roadmap_lifecycle_status_and_outline_sync(self):
+        """R23: roadmap validation/lifecycle pruning, outline sync/progress/recovery, status, export and sync."""
+        c = self.new_course("r23", course_name="R23 纲要课程", exam_date="2026-12-20")
+        a, b, cc, na, known, off = self.add_points([
+            point_spec("R23 考点甲", chapter="第1章", code="1.1", weight=2),
+            point_spec("R23 考点乙", chapter="第1章", code="1.2", weight=2),
+            point_spec("R23 考点丙", chapter="第2章", code="2.1", weight=3),
+            point_spec("R23 不考点", chapter="第2章", scope="不考", scope_note="超纲"),
+            point_spec("R23 了解点", chapter="第2章", scope="了解", scope_note="仅了解"),
+            point_spec("R23 待停用点", chapter="第3章", code="3.1", weight=2),
+        ], course=c)
+        self.update_points([{"id": off, "status": "已停用"}], course=c)
+        outline_path = c / "备考纲要.md"
+
+        # --- course set roadmap validation: multi-round reuse accepted, [] clears ---
+        live_rm = [
+            {"chapter": "第1章", "title": "第一轮", "point_ids": [a, b], "focus": "基础"},
+            {"chapter": "第2章", "title": "第二轮", "point_ids": [a, cc], "focus": "综合"},
+        ]
+        self.course_set({"roadmap": live_rm}, course=c)
+        self.assertEqual(self.course_show(course=c)["course"]["roadmap"], live_rm)
+        st_live = self.status(course=c)
+        self.assertIs(st_live["course"]["has_roadmap"], True)
+        self.assertEqual([item["label"] for item in st_live["roadmap"]], ["R1", "R2"])
+        self.assertEqual(st_live["roadmap"][0]["point_ids"], [a, b])
+        self.assertEqual(st_live["roadmap"][1]["point_ids"], [a, cc],
+                         "same point_id may be reused across different roadmap rounds")
+
+        res_clear = self.course_set({"roadmap": []}, course=c)
+        self.assertNotIn("warnings", res_clear)
+        self.assertEqual(self.course_show(course=c)["course"]["roadmap"], [])
+        st_clear = self.status(course=c)
+        self.assertIs(st_clear["course"]["has_roadmap"], False)
+        self.assertEqual(st_clear["roadmap"], [])
+        self.assertFalse("轮次预安排" in outline_path.read_text(encoding="utf-8"))
+
+        base_rm = [{"chapter": "第1章", "title": "基线轮", "point_ids": [a, b], "focus": "基线"}]
+        self.course_set({"roadmap": base_rm}, course=c)
+        snap = self.snapshot(c)
+        outline_hash = sha256_file(outline_path)
+        root_hash = sha256_file(self.root_page(c))
+
+        def reject(payload, needles, label):
+            with self.subTest(case=label):
+                r = self.expect_fail("course", "set", obj=payload, course=c)
+                self.assert_mentions(r.combined, *needles)
+                self.assertEqual(self.snapshot(c), snap,
+                                 f"rejected roadmap must not alter DB ({label})")
+                self.assertEqual(sha256_file(outline_path), outline_hash,
+                                 f"rejected roadmap must not rewrite 备考纲要.md ({label})")
+                self.assertEqual(sha256_file(self.root_page(c)), root_hash,
+                                 f"rejected roadmap must not rewrite root page ({label})")
+
+        reject({"roadmap": [{"chapter": "第1章", "title": "同轮重复",
+                             "point_ids": [a, a], "focus": ""}]},
+               ("point_ids", "重复", f"p{a}"), "duplicate point in same round")
+        reject({"roadmap": [{"chapter": "第1章", "title": "空轮",
+                             "point_ids": [], "focus": ""}]},
+               ("point_ids", "非空"), "empty point_ids")
+        reject({"roadmap": [{"chapter": "第2章", "title": "不考点",
+                             "point_ids": [na], "focus": ""}]},
+               (f"p{na}", "不考", "考内"), "scope 不考 rejected")
+        reject({"roadmap": [{"chapter": "第2章", "title": "了解点",
+                             "point_ids": [known], "focus": ""}]},
+               (f"p{known}", "了解", "考内"), "scope 了解 rejected")
+        reject({"roadmap": [{"chapter": "第3章", "title": "停用点",
+                             "point_ids": [off], "focus": ""}]},
+               (f"p{off}", "已停用", "有效"), "deactivated point rejected")
+        reject({"roadmap": [{"chapter": "第x章", "title": "不存在点",
+                             "point_ids": [999999], "focus": ""}]},
+               ("999999", "不存在"), "nonexistent point rejected")
+        reject({"plan_md": "旧字段不应被接受"}, ("plan_md", "未知"), "legacy plan_md rejected")
+        reject({"roadmap": base_rm, "plan_md": "旧字段并存"}, ("plan_md", "未知"),
+               "legacy plan_md mixed rejected")
+        self.assertEqual(self.course_show(course=c)["course"]["roadmap"], base_rm)
+
+        # --- uncovered in-scope points produce accurate warnings ---
+        res_unc = self.course_set({"roadmap": [
+            {"chapter": "第1章", "title": "只覆甲", "point_ids": [a], "focus": ""},
+        ]}, course=c)
+        warns = [str(w) for w in (res_unc.get("warnings") or [])]
+        unc = [w for w in warns if "未覆盖" in w]
+        self.assertEqual(len(unc), 1, f"expected exactly one uncovered warning: {warns!r}")
+        self.assertIn("roadmap 未覆盖", unc[0])
+        self.assertRegex(unc[0], rf"(?<!\d)p{b}(?!\d)")
+        self.assertRegex(unc[0], rf"(?<!\d)p{cc}(?!\d)")
+        self.assertNotRegex(unc[0], rf"(?<!\d)p{a}(?!\d)")
+        for absent in (off, na, known):
+            self.assertNotRegex(unc[0], rf"(?<!\d)p{absent}(?!\d)",
+                                f"non-covered-eligible p{absent} must not appear in warning")
+
+        # --- lifecycle roadmap with cross-round point reuse ---
+        life_rm = [
+            {"chapter": "第1章 基础", "title": "分裂轮", "point_ids": [a, b], "focus": "拆分"},
+            {"chapter": "第2章 提升", "title": "移出轮", "point_ids": [b, cc], "focus": "移出清理"},
+            {"chapter": "第3章 冲刺", "title": "删除轮", "point_ids": [cc], "focus": "删除清空"},
+        ]
+        self.course_set({"roadmap": life_rm}, course=c)
+
+        # point split expands parent ID in place into child IDs (order preserved) and syncs 备考纲要.md.
+        split_resp = self.split_point(a, [
+            {"name": "R23 子甲", "criteria": "R23 子甲验收标准"},
+            {"name": "R23 子乙", "criteria": "R23 子乙验收标准"},
+        ], course=c)
+        a1, a2 = norm_ids(split_resp["children"])
+        self.assertEqual(self.course_show(course=c)["course"]["roadmap"], [
+            {"chapter": "第1章 基础", "title": "分裂轮", "point_ids": [a1, a2, b], "focus": "拆分"},
+            {"chapter": "第2章 提升", "title": "移出轮", "point_ids": [b, cc], "focus": "移出清理"},
+            {"chapter": "第3章 冲刺", "title": "删除轮", "point_ids": [cc], "focus": "删除清空"},
+        ])
+        outline = outline_path.read_text(encoding="utf-8")
+        self.assertIn("| R1 | 第1章 基础 | 分裂轮 | R23 子甲、R23 子乙、1.2 | 拆分 | 0/3 未测 |", outline)
+        self.assertNotIn("1.1", outline)
+
+        # point update deactivate cleans roadmap; partial removal gives no empty-round warning.
+        upd_b = self.update_points([{"id": b, "status": "已停用"}], course=c)
+        self.assertEqual(upd_b.get("updated"), 1)
+        self.assertFalse(any("自动移除" in str(w) for w in (upd_b.get("warnings") or [])),
+                         f"partial removal must not warn: {upd_b.get('warnings')!r}")
+        self.assertEqual(self.course_show(course=c)["course"]["roadmap"], [
+            {"chapter": "第1章 基础", "title": "分裂轮", "point_ids": [a1, a2], "focus": "拆分"},
+            {"chapter": "第2章 提升", "title": "移出轮", "point_ids": [cc], "focus": "移出清理"},
+            {"chapter": "第3章 冲刺", "title": "删除轮", "point_ids": [cc], "focus": "删除清空"},
+        ])
+        outline = outline_path.read_text(encoding="utf-8")
+        self.assertIn("| R1 | 第1章 基础 | 分裂轮 | R23 子甲、R23 子乙 | 拆分 | 0/2 未测 |", outline)
+
+        # point update moving out of 考内 removes point; rounds emptied are auto-deleted with warnings.
+        upd_cc = self.update_points([{"id": cc, "scope": "了解"}], course=c)
+        warns_cc = [str(w) for w in (upd_cc.get("warnings") or [])]
+        joined_cc = "\n".join(warns_cc)
+        self.assertIn("移出轮", joined_cc)
+        self.assertIn("删除轮", joined_cc)
+        self.assertNotIn("分裂轮", joined_cc)
+        self.assertEqual(len([w for w in warns_cc if "自动移除该计划轮次" in w]), 2,
+                         f"expected two emptied-round warnings: {warns_cc!r}")
+        self.assertEqual(self.course_show(course=c)["course"]["roadmap"], [
+            {"chapter": "第1章 基础", "title": "分裂轮", "point_ids": [a1, a2], "focus": "拆分"},
+        ])
+        outline = outline_path.read_text(encoding="utf-8")
+        self.assertIn("| R1 | 第1章 基础 | 分裂轮 | R23 子甲、R23 子乙 | 拆分 | 0/2 未测 |", outline)
+        self.assertNotIn("移出轮", outline)
+        self.assertNotIn("删除轮", outline)
+
+        # point delete cleans roadmap and warns when its whole plan round is emptied.
+        [solo] = self.add_points([
+            point_spec("R23 删除单点", chapter="第4章", code="4.1", weight=2),
+        ], course=c)
+        self.course_set({"roadmap": [
+            {"chapter": "第1章 基础", "title": "分裂轮", "point_ids": [a1, a2], "focus": "拆分"},
+            {"chapter": "第4章", "title": "删除清空轮", "point_ids": [solo], "focus": "删除"},
+        ]}, course=c)
+        del_res = self.ok_json("point", "delete", str(solo), course=c)
+        self.assertEqual(norm_id(del_res["deleted"]), solo)
+        warns_del = [str(w) for w in (del_res.get("warnings") or [])]
+        self.assertEqual(len(warns_del), 1, f"expected one emptied-round warning: {warns_del!r}")
+        self.assertIn("删除清空轮", warns_del[0])
+        self.assertIn("自动移除该计划轮次", warns_del[0])
+        self.assertEqual(self.course_show(course=c)["course"]["roadmap"], [
+            {"chapter": "第1章 基础", "title": "分裂轮", "point_ids": [a1, a2], "focus": "拆分"},
+        ])
+        outline = outline_path.read_text(encoding="utf-8")
+        self.assertNotIn("删除清空轮", outline)
+        self.assertIn("R23 子甲", outline)
+
+        # preferences-only update must not touch 备考纲要.md (busy directory proves no write attempted).
+        outline_path.unlink()
+        outline_path.mkdir()
+        (outline_path / "busy.txt").write_text("R23_BUSY", encoding="utf-8")
+        try:
+            res_pref = self.course_set({"preferences": ["R23 偏好一句"]}, course=c)
+            self.assertEqual(res_pref["course"]["preferences"], ["R23 偏好一句"])
+            self.assertTrue(outline_path.is_dir(),
+                            "preferences-only course set must not rewrite 备考纲要.md")
+        finally:
+            (outline_path / "busy.txt").unlink()
+            outline_path.rmdir()
+
+        # --- round grade refreshes 备考纲要.md derived progress; busy outline dir yields commit-aware PageError ---
+        g_pass, g_retest, g_ok, g_untested = self.add_points([
+            point_spec("R23 全过点", chapter="第5章 进度", weight=2),
+            point_spec("R23 复测点", chapter="第5章 进度", weight=2),
+            point_spec("R23 同行过点", chapter="第5章 进度", weight=2),
+            point_spec("R23 未测点", chapter="第5章 进度", weight=2),
+        ], course=c)
+        progress_rm = [
+            {"chapter": "第5章 进度", "title": "全过轮", "point_ids": [g_pass], "focus": "全过路径"},
+            {"chapter": "第5章 进度", "title": "复测轮", "point_ids": [g_retest, g_ok], "focus": "复测路径"},
+            {"chapter": "第5章 进度", "title": "未测轮", "point_ids": [g_untested, a1, a2], "focus": "未测路径"},
+        ]
+        res_prog = self.course_set({"roadmap": progress_rm}, course=c)
+        self.assertNotIn("warnings", res_prog, f"all active 考内 points must be covered: {res_prog!r}")
+        outline = outline_path.read_text(encoding="utf-8")
+        self.assertIn("| R1 | 第5章 进度 | 全过轮 | R23 全过点 | 全过路径 | 0/1 未测 |", outline)
+        self.assertIn("| R2 | 第5章 进度 | 复测轮 | R23 复测点、R23 同行过点 | 复测路径 | 0/2 未测 |", outline)
+        self.assertIn("| R3 | 第5章 进度 | 未测轮 | R23 未测点、R23 子甲、R23 子乙 | 未测路径 | 0/3 未测 |", outline)
+
+        payload = simple_paper("R23 进度轮", [
+            part("q1.1", [pt_ref(g_pass, main=True)], prompt="全过", answer="A1", rubric="R1"),
+            part("q1.2", [pt_ref(g_retest, main=True)], prompt="复测", answer="A2", rubric="R2"),
+            part("q1.3", [pt_ref(g_ok, main=True)], prompt="同行过", answer="A3", rubric="R3"),
+        ])
+        d = self.draft(payload, course=c)
+        rid = norm_id(d["round_id"])
+        self.publish(rid, course=c)
+        outline_path.unlink()
+        outline_path.mkdir()
+        (outline_path / "busy.txt").write_text("R23_BUSY", encoding="utf-8")
+        grade_parts = [
+            gpart("q1.1", [res(g_pass, "全对")], answer_text="作1", analysis_md="析1"),
+            gpart("q1.2", [res(g_retest, "有错", ["原理"])], answer_text="作2", analysis_md="析2"),
+            gpart("q1.3", [res(g_ok, "全对")], answer_text="作3", analysis_md="析3"),
+        ]
+        r = self.run_cli("round", "grade", str(rid), obj={"parts": grade_parts}, course=c)
+        self.assertNotEqual(r.returncode, 0, fmt_cli(r))
+        self.assertEqual(r.stdout, "", "post-commit grade sync failure must not print success JSON")
+        for needle in ("已提交", "不要重复批改", "prep sync"):
+            self.assertIn(needle, r.stderr, fmt_cli(r))
+        self.assertIn("备考纲要.md", r.stderr, fmt_cli(r))
+        self.assertEqual(self.db_round(rid, course=c)["state"], "已批改")
+        self.assertEqual(len(self.db_grades(rid, course=c)), 3)
+        self.assertTrue(self.view_page(rid, c).is_file())
+        (outline_path / "busy.txt").unlink()
+        outline_path.rmdir()
+        snap_after_grade = self.snapshot(c)
+        synced = self.ok_json("sync", course=c)
+        self.assertTrue(synced.get("outline_md"))
+        self.assertTrue(outline_path.is_file())
+        self.assertEqual(self.snapshot(c), snap_after_grade, "prep sync recovery must not mutate DB")
+        outline = outline_path.read_text(encoding="utf-8")
+        self.assertIn("| R1 | 第5章 进度 | 全过轮 | R23 全过点 | 全过路径 | ✅ 1/1 已过 |", outline)
+        self.assertIn("| R2 | 第5章 进度 | 复测轮 | R23 复测点、R23 同行过点 | 复测路径 | 1/2（1 待复测） |", outline)
+        self.assertIn("| R3 | 第5章 进度 | 未测轮 | R23 未测点、R23 子甲、R23 子乙 | 未测路径 | 0/3 未测 |", outline)
+        self.assertNotIn("练习偏好", outline)
+        self.assertNotIn("R23 偏好一句", outline)
+
+        # --- status --json and text: roadmap with per-round progress, has_roadmap, has_study_plan_file ---
+        st = self.status(course=c)
+        self.assertIs(st["course"]["has_roadmap"], True)
+        self.assertNotIn("has_plan", st["course"])
+        self.assertEqual([item["label"] for item in st["roadmap"]], ["R1", "R2", "R3"])
+        self.assertEqual(st["roadmap"][0]["progress"],
+                         {"passed": 1, "preliminary": 0, "retest": 0, "untested": 0, "total": 1})
+        self.assertEqual(st["roadmap"][1]["progress"],
+                         {"passed": 1, "preliminary": 0, "retest": 1, "untested": 0, "total": 2})
+        self.assertEqual(st["roadmap"][2]["progress"],
+                         {"passed": 0, "preliminary": 0, "retest": 0, "untested": 3, "total": 3})
+        self.assertEqual(st["roadmap"][1]["point_labels"], ["R23 复测点", "R23 同行过点"])
+        self.assertEqual(st["roadmap"][2]["point_labels"], ["R23 未测点", "R23 子甲", "R23 子乙"])
+        self.assertIs(st["has_study_plan_file"], False)
+        st_text0 = self.ok("status", course=c).stdout
+        self.assertIn("轮次纲要：共 3 轮（已清 1 轮）；下一未清：R2 第5章 进度 · 复测轮（1/2）", st_text0)
+        self.assertNotIn("按天计划", st_text0)
+
+        study_plan = c / "复习计划.md"
+        study_plan.write_text("# 复习计划\n", encoding="utf-8")
+        try:
+            st2 = self.status(course=c)
+            self.assertIs(st2["has_study_plan_file"], True)
+            st_text1 = self.ok("status", course=c).stdout
+            self.assertIn("按天计划：复习计划.md（已建立）", st_text1)
+            self.assertIn("轮次纲要：共 3 轮（已清 1 轮）", st_text1)
+            self.assertIn("R2 第5章 进度 · 复测轮（1/2）", st_text1)
+        finally:
+            study_plan.unlink()
+        st3 = self.status(course=c)
+        self.assertIs(st3["has_study_plan_file"], False)
+        self.assertNotIn("按天计划", self.ok("status", course=c).stdout)
+
+        # --- export outline (stdout + --out) succeeds; export plan is rejected ---
+        out_stdout = self.export_text("outline", course=c)
+        self.assertIn("| R1 | 第5章 进度 | 全过轮 | R23 全过点 | 全过路径 | ✅ 1/1 已过 |", out_stdout)
+        self.assertIn("| R2 | 第5章 进度 | 复测轮 | R23 复测点、R23 同行过点 | 复测路径 | 1/2（1 待复测） |", out_stdout)
+        self.assertIn("| R3 | 第5章 进度 | 未测轮 | R23 未测点、R23 子甲、R23 子乙 | 未测路径 | 0/3 未测 |", out_stdout)
+        self.assertNotIn("练习偏好", out_stdout)
+        out_path = self.tmp / "r23_exports" / "outline.md"
+        out_r = self.ok("export", "outline", "--out", str(out_path), course=c, cwd=c)
+        self.assertEqual(out_r.json().get("chars"), len(out_stdout))
+        self.assertTrue(out_path.is_file())
+        self.assertEqual(out_path.read_text(encoding="utf-8"), out_stdout)
+        legacy = self.expect_fail("export", "plan", course=c, expect_code=None)
+        self.assertTrue(legacy.stderr.strip())
+
+        # --- sync --all-views must not rewrite existing views/mistakes.html (sha256 unchanged) ---
+        mk = self.ok_json("export", "mistakes", "--html", course=c)
+        self.assertEqual(mk.get("count"), 1, f"expected one mistake item: {mk!r}")
+        mistakes_path = c / "_agent" / "prep" / "views" / "mistakes.html"
+        self.assertTrue(mistakes_path.is_file())
+        self.assertIn("错题本", mistakes_path.read_text(encoding="utf-8"))
+        mistakes_path.write_text(
+            mistakes_path.read_text(encoding="utf-8") + "\n<!-- R23_KEEP_MISTAKES_SENTINEL -->\n",
+            encoding="utf-8")
+        mistakes_hash = sha256_file(mistakes_path)
+        snap_sync = self.snapshot(c)
+        synced_views = self.ok_json("sync", "--all-views", course=c)
+        self.assertEqual(norm_ids(synced_views.get("views") or []), [rid])
+        self.assertEqual(sha256_file(mistakes_path), mistakes_hash,
+                         "sync --all-views must not rewrite existing views/mistakes.html")
+        self.assertIn("R23_KEEP_MISTAKES_SENTINEL", mistakes_path.read_text(encoding="utf-8"))
+        self.assertTrue(self.view_page(rid, c).is_file())
+        self.assertEqual(self.snapshot(c), snap_sync, "prep sync --all-views must not mutate DB")
+
+    # ------------------------------------------------------------------
+    # R24
+    # ------------------------------------------------------------------
+    def test_R24_tabular_points_and_outline_md_escaping(self):
+        """R24: 考点.md is tabular (no criteria/quote); 备考纲要.md tables escape pipes and flatten breaks; export points keeps criteria."""
+        c = self.new_course("r24", course_name="R24 表格课程", exam_date="2026-12-20")
+        CR, LS = chr(13), chr(0x2028)
+        inj_chapter = f"R24 章|节{CR}换{LS}行"
+        inj_name = f"R24 名|字{CR}换{LS}行"
+        crit = "R24_CRITERIA_SENTINEL_DO_NOT_RENDER_IN_POINTS_MD"
+        excl_name = f"R24 排除|名{CR}换{LS}行"
+        excl_note = f"超|纲{CR}注{LS}释"
+        p_main, _p_excl = self.add_points([
+            point_spec(inj_name, chapter=inj_chapter, code="1.1", weight=3, criteria=crit),
+            point_spec(excl_name, chapter="R24 外|章", scope="不考", weight=1,
+                       criteria="R24_EXCL_CRITERIA_SENTINEL", scope_note=excl_note),
+        ], course=c)
+        inj_title = f"R24 标题|甲{CR}乙{LS}丙"
+        inj_focus = f"R24 侧重|A{CR}B{LS}C"
+        self.course_set({
+            "exam_notes": "R24_EXAM_NOTES_SENTINEL 闭卷笔试",
+            "roadmap": [{
+                "chapter": inj_chapter, "title": inj_title,
+                "point_ids": [p_main], "focus": inj_focus,
+            }],
+            "preferences": ["R24_PREF_SENTINEL 每次三问"],
+        }, course=c)
+        inj_clue = f"R24 线索|一{CR}二{LS}三"
+        inj_clue_ch = f"R24 线索章|X{CR}Y{LS}Z"
+        inj_src = f"来源|S{CR}T{LS}U"
+        self.clue_add([{"content": inj_clue, "chapter": inj_clue_ch, "source": inj_src}], course=c)
+
+        points_md_path = c / "考点.md"
+        outline_path = c / "备考纲要.md"
+        self.assertTrue(points_md_path.is_file())
+        self.assertTrue(outline_path.is_file())
+        md_bytes = points_md_path.read_bytes()
+        outline_bytes = outline_path.read_bytes()
+        md = md_bytes.decode("utf-8")
+        outline = outline_bytes.decode("utf-8")
+        for label, raw_bytes in (("考点.md", md_bytes), ("备考纲要.md", outline_bytes)):
+            self.assertNotIn(b"\r", raw_bytes, f"{label}: raw CR found in file")
+            decoded = raw_bytes.decode("utf-8")
+            self.assertNotIn(chr(0x2028), decoded, f"{label}: raw U+2028 found in file")
+            self.assertNotIn(chr(0x2029), decoded, f"{label}: raw U+2029 found in file")
+
+        def table_cells(line):
+            s = line.strip()
+            if not (s.startswith("|") and s.endswith("|")):
+                return None
+            marker = "\x00"
+            body = s[1:-1].replace("\\|", marker)
+            return [cell.strip().replace(marker, "\\|") for cell in body.split("|")]
+
+        # --- 考点.md: chapter 4-col table + non-scope 4-col table, no criteria or quote block ---
+        self.assertIn("# R24 表格课程 · 考点", md)
+        self.assertIn("> 考内总计 1 · 已过 0 · 初步过 0 · 待复测 0 · 未测 1 · 目标考试日：2026-12-20", md)
+        self.assertIn(f"## R24 章|节 换 行（已过 0 / 考内 1）", md)
+        self.assertIn("| 编号 | 考点 | 状态 | 权重 |", md)
+        self.assertIn("| --- | --- | --- | --- |", md)
+        self.assertIn(r"| 1.1 | R24 名\|字 换 行 | 未测 | 3 |", md)
+        self.assertIn("**非考内条目**", md)
+        self.assertIn("| 编号 | 考点 | 范围 | 说明 |", md)
+        self.assertIn(r"| — | ~~R24 排除\|名 换 行~~ | 不考 | 超\|纲 注 释 |", md)
+        self.assertNotIn(crit, md, "考点.md must not render criteria content")
+        self.assertNotIn("R24_EXCL_CRITERIA_SENTINEL", md)
+        for line in md.splitlines():
+            if line.lstrip().startswith(">"):
+                self.assertTrue(line.startswith("> 考内总计 "),
+                                f"考点.md must not contain criteria quote blocks: {line!r}")
+        md_table_lines = [ln for ln in md.splitlines() if ln.lstrip().startswith("|")]
+        self.assertEqual(len(md_table_lines), 6, f"expected 2 header/sep/row tables: {md_table_lines!r}")
+        for line in md_table_lines:
+            cells = table_cells(line)
+            self.assertIsNotNone(cells, f"malformed 考点.md table row: {line!r}")
+            self.assertEqual(len(cells), 4, f"考点.md table row must have 4 columns: {line!r}")
+        self.assertEqual(md.count(r"R24 名\|字 换 行"), 1)
+        self.assertIn(r"\|", md)
+
+        # --- 备考纲要.md: exam info + 6-col roadmap table + 3-col clue table; no practice preferences ---
+        self.assertIn("# R24 表格课程 · 备考纲要", outline)
+        self.assertIn("> 目标考试日：2026-12-20", outline)
+        self.assertIn("## 考情与口径", outline)
+        self.assertIn("R24_EXAM_NOTES_SENTINEL 闭卷笔试", outline)
+        self.assertIn("## 轮次预安排", outline)
+        self.assertIn("| 序 | 章节 | 轮次主题 | 目标考点 | 题型侧重 | 当前进度 |", outline)
+        self.assertIn("| --- | --- | --- | --- | --- | --- |", outline)
+        self.assertIn(r"| R1 | R24 章\|节 换 行 | R24 标题\|甲 乙 丙 | 1.1 | R24 侧重\|A B C | 0/1 未测 |", outline)
+        self.assertIn("## 待补疑点", outline)
+        self.assertIn("| 章节 | 疑点 | 来源 |", outline)
+        self.assertIn("| --- | --- | --- |", outline)
+        self.assertIn(r"| R24 线索章\|X Y Z | R24 线索\|一 二 三 | 来源\|S T U |", outline)
+        self.assertNotIn("练习偏好", outline)
+        self.assertNotIn("R24_PREF_SENTINEL", outline)
+        section = ""
+        outline_table_rows = 0
+        for line in outline.splitlines():
+            if line.startswith("## "):
+                section = line
+            if line.lstrip().startswith("|"):
+                outline_table_rows += 1
+                cells = table_cells(line)
+                self.assertIsNotNone(cells, f"malformed 备考纲要.md table row: {line!r}")
+                if "轮次预安排" in section:
+                    self.assertEqual(len(cells), 6,
+                                     f"轮次预安排 row must have 6 columns: {line!r}")
+                elif "待补疑点" in section:
+                    self.assertEqual(len(cells), 3,
+                                     f"待补疑点 row must have 3 columns: {line!r}")
+                else:
+                    self.fail(f"unexpected table outside roadmap/clue sections: {line!r}")
+        self.assertEqual(outline_table_rows, 6,
+                         "expected roadmap table (header/sep/row) + clue table (header/sep/row)")
+
+        # --- export points still carries full 验收标准 (criteria) ---
+        exported = self.export_text("points", course=c)
+        self.assertIn("验收标准：", exported)
+        self.assertIn(crit, exported)
+        self.assertIn("R24_EXCL_CRITERIA_SENTINEL", exported)
