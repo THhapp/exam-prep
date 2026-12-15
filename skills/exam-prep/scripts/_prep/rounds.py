@@ -142,16 +142,16 @@ def cmd_round_draft(args):
     warnings, created = [], []
     scan_math_warnings(title, "title", warnings)
     with db_session(args.dir) as (conn, paths):
-        try:
-            paper = normalize_questions(paths, payload["questions"], warnings, created)
-            validate_paper(conn, paper)
-            with conn:
+        with write_tx(conn):
+            try:
+                paper = normalize_questions(paths, payload["questions"], warnings, created)
+                validate_paper(conn, paper)
                 cur = conn.execute("INSERT INTO rounds(title, state, paper_json, created_at) VALUES (?, '草稿', ?, ?)",
                                    (title, json.dumps(paper, ensure_ascii=False), now_utc()))
                 rid = cur.lastrowid
-        except BaseException:
-            _cleanup_assets(created)
-            raise
+            except BaseException:
+                _cleanup_assets(created)
+                raise
     print(json.dumps(_draft_response(rid, paper, warnings), ensure_ascii=False))
     return 0
 
@@ -168,16 +168,16 @@ def cmd_round_update(args):
         title_in = as_text(payload["title"], "title", required=True)
         scan_math_warnings(title_in, "title", warnings)
     with db_session(args.dir) as (conn, paths):
-        try:
-            new_paper = None
-            if "questions" in payload:
-                new_paper = normalize_questions(paths, payload["questions"], warnings, created)
-            with write_tx(conn):
+        with write_tx(conn):
+            try:
                 row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
                 if row is None:
                     raise ValueError(f"轮次 r{rid} 不存在")
                 if row["state"] != "草稿":
                     raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，仅草稿可修改")
+                new_paper = None
+                if "questions" in payload:
+                    new_paper = normalize_questions(paths, payload["questions"], warnings, created)
                 title = title_in if title_in is not None else row["title"]
                 paper = new_paper if new_paper is not None else json.loads(row["paper_json"])
                 if new_paper is not None:
@@ -187,9 +187,9 @@ def cmd_round_update(args):
                     (title, json.dumps(paper, ensure_ascii=False), rid))
                 if cur.rowcount != 1:
                     raise ValueError(f"轮次 r{rid} 已不存在或状态已变化，无法改稿")
-        except BaseException:
-            _cleanup_assets(created)
-            raise
+            except BaseException:
+                _cleanup_assets(created)
+                raise
     print(json.dumps(_draft_response(rid, paper, warnings), ensure_ascii=False))
     return 0
 
@@ -571,18 +571,20 @@ def cmd_round_grade(args):
         raise ValueError("round grade 输入 parts 必须为非空数组")
     warnings, created = [], []
     with db_session(args.dir) as (conn, paths):
-        try:
-            with write_tx(conn):
+        with write_tx(conn):
+            try:
                 row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
                 if row is None:
                     raise ValueError(f"轮次 r{rid} 不存在")
                 if row["state"] == "草稿":
                     raise ValueError(f"轮次 r{rid} 为草稿，拒绝批改；请先执行 round publish")
+                if row["state"] not in ("待批改", "已批改"):
+                    raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，无法批改")
                 paper = json.loads(row["paper_json"])
                 graded_parts = submit_grade(conn, paths, row, paper, parts_in, warnings, created)
-        except BaseException:
-            _cleanup_assets(created)
-            raise
+            except BaseException:
+                _cleanup_assets(created)
+                raise
         action = f"round grade r{rid}"
         try:
             write_page(paths["views"] / f"r{rid}.html", render_round_html(conn, paths, rid))

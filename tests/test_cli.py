@@ -12,6 +12,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 from pathlib import Path
 from unittest import mock
@@ -2205,3 +2207,155 @@ class CliTests(PrepTestCase):
         self.assertNotIn("不要重复批改", r.stderr)
         self.assertIn("不要重复提交", r.stderr)
         self.assertEqual(self.db_rounds(course=c3), [])
+
+    # ------------------------------------------------------------------
+    # R16
+    # ------------------------------------------------------------------
+    def test_R16_concurrent_shared_asset_not_deleted_on_failure(self):
+        """R16: a failed concurrent request (invalid-round edit or validation rollback) never deletes the shared asset committed by the other request."""
+        store, rounds_mod = load_engine()
+
+        def make_conn(course):
+            conn = sqlite3.connect(str(db_path(course)), timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            return conn
+
+        def run_pair(course, rid_a, payload_a, rid_b, payload_b, label):
+            paths = store.prep_paths(course)
+            payload_dir = self.tmp / f"r16_{label}"
+            payload_dir.mkdir(parents=True, exist_ok=True)
+            file_a = payload_dir / "a.json"
+            file_b = payload_dir / "b.json"
+            file_a.write_text(json.dumps(payload_a, ensure_ascii=False), encoding="utf-8")
+            file_b.write_text(json.dumps(payload_b, ensure_ascii=False), encoding="utf-8")
+            sessions, results, errors = {}, {}, {}
+
+            @contextlib.contextmanager
+            def per_thread_session(_dir):
+                yield sessions[threading.current_thread().name], paths
+
+            def worker(name, rid, file_path):
+                conn = make_conn(course)
+                sessions[name] = conn
+                try:
+                    rounds_mod.cmd_round_update(types.SimpleNamespace(
+                        dir=str(course), id=str(rid), file=str(file_path), stdin=False))
+                    results[name] = "ok"
+                except BaseException as exc:
+                    results[name] = "error"
+                    errors[name] = exc
+                finally:
+                    with contextlib.suppress(sqlite3.Error):
+                        if conn.in_transaction:
+                            conn.rollback()
+                    conn.close()
+
+            real_session = rounds_mod.db_session
+            real_normalize = rounds_mod.normalize_questions
+
+            def slow_normalize_for_a(paths_arg, raw_questions, warnings, created=None):
+                out = real_normalize(paths_arg, raw_questions, warnings, created)
+                if threading.current_thread().name == "r16-A":
+                    time.sleep(0.5)
+                return out
+
+            rounds_mod.db_session = per_thread_session
+            rounds_mod.normalize_questions = slow_normalize_for_a
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ta = threading.Thread(target=worker, args=("r16-A", rid_a, file_a), name="r16-A")
+                    tb = threading.Thread(target=worker, args=("r16-B", rid_b, file_b), name="r16-B")
+                    ta.start()
+                    time.sleep(0.1)
+                    tb.start()
+                    ta.join(timeout=30)
+                    tb.join(timeout=30)
+            finally:
+                rounds_mod.db_session = real_session
+                rounds_mod.normalize_questions = real_normalize
+            self.assertFalse(ta.is_alive(), f"{label}: thread A still alive (lock deadlock?)")
+            self.assertFalse(tb.is_alive(), f"{label}: thread B still alive (lock deadlock?)")
+            return results, errors
+
+        # (a) A edits an already-graded round r1 with the shared image while B edits a legal draft r2 with it.
+        c1 = self.new_course("r16_a")
+        [pid1] = self.add_points([point_spec("R16 并发改稿考点")], course=c1)
+        r1, _, _ = self.draft_and_publish(
+            single_point_paper("R16 已批改轮", pid1, prompt="R16_GRADED_PROMPT"), course=c1)
+        self.grade(r1, [gpart("q1.1", [res(pid1, "全对")], answer_text="R16_作", analysis_md="R16_析")],
+                   course=c1)
+        r2 = norm_id(self.draft(
+            single_point_paper("R16 合法草稿", pid1, prompt="R16_DRAFT_OLD"), course=c1)["round_id"])
+        img_a = unique_png_bytes(1616)
+        src_a = write_bytes(self.tmp / "r16_src_a" / "shared.png", img_a)
+        fname_a = sha256_bytes(img_a)[:16] + ".png"
+        dest_a = self.assets_dir(c1) / fname_a
+        self.assertFalse(dest_a.exists(), "R16(a): shared asset should not exist before the race")
+        payload_a1 = simple_paper("R16_R1_改稿", [
+            part("q1.1", [pt_ref(pid1, main=True)], prompt="R16_R1_NEW", answer="A", rubric="R"),
+        ], images=[src_a.as_posix()])
+        payload_b1 = simple_paper("R16_草稿改稿", [
+            part("q1.1", [pt_ref(pid1, main=True)], prompt="R16_DRAFT_NEW", answer="A", rubric="R"),
+        ], images=[src_a.as_posix()])
+        results, errors = run_pair(c1, r1, payload_a1, r2, payload_b1, "a")
+        self.assertEqual(results.get("r16-A"), "error", "R16(a): graded round update must be rejected")
+        self.assertIsInstance(errors.get("r16-A"), ValueError)
+        self.assertIn("仅草稿可修改", str(errors["r16-A"]))
+        self.assertEqual(results.get("r16-B"), "ok",
+                         f"R16(a): legal draft update failed: {errors.get('r16-B')!r}")
+        self.assertEqual(self.db_round(r1, course=c1)["state"], "已批改")
+        row2 = self.db_round(r2, course=c1)
+        self.assertEqual(row2["state"], "草稿")
+        paper2 = json.loads(row2["paper_json"])
+        self.assertEqual(paper2["questions"][0]["images"], [fname_a],
+                         "R16(a): concurrent legal draft lost its image reference")
+        self.assertTrue(dest_a.is_file(),
+                        "R16(a): failed request deleted the concurrent request's shared asset")
+        self.assertEqual(dest_a.read_bytes(), img_a)
+        self.assertEqual(tree_hashes(self.assets_dir(c1)), {fname_a: sha256_bytes(img_a)},
+                         "R16(a): assets dir must contain only the referenced file (no temp/orphan)")
+        self.publish(r2, course=c1)
+        root_dom = parse_html(self.root_page(c1).read_text(encoding="utf-8"))
+        self.assertIn(img_a, decoded_images(root_dom),
+                      "R16(a): published root page must still inline the shared PNG")
+        self.assertNotIn("附件缺失", root_dom.visible_text())
+
+        # (b) A legal-draft update that fails validation (no main point) races B's valid update on another draft.
+        c2 = self.new_course("r16_b")
+        [pid2] = self.add_points([point_spec("R16 校验失败考点")], course=c2)
+        r3 = norm_id(self.draft(
+            single_point_paper("R16 校验失败草稿", pid2, prompt="R16_BAD_OLD"), course=c2)["round_id"])
+        r4 = norm_id(self.draft(
+            single_point_paper("R16 成功草稿", pid2, prompt="R16_GOOD_OLD"), course=c2)["round_id"])
+        img_b = unique_png_bytes(1617)
+        src_b = write_bytes(self.tmp / "r16_src_b" / "shared.png", img_b)
+        fname_b = sha256_bytes(img_b)[:16] + ".png"
+        dest_b = self.assets_dir(c2) / fname_b
+        self.assertFalse(dest_b.exists(), "R16(b): shared asset should not exist before the race")
+        payload_a2 = simple_paper("R16_校验失败", [
+            part("q1.1", [pt_ref(pid2, main=False)], prompt="R16_BAD_NEW", answer="A", rubric="R"),
+        ], images=[src_b.as_posix()])
+        payload_b2 = simple_paper("R16_校验成功", [
+            part("q1.1", [pt_ref(pid2, main=True)], prompt="R16_GOOD_NEW", answer="A", rubric="R"),
+        ], images=[src_b.as_posix()])
+        results_b, errors_b = run_pair(c2, r3, payload_a2, r4, payload_b2, "b")
+        self.assertEqual(results_b.get("r16-A"), "error", "R16(b): invalid update must fail validation")
+        self.assertIsInstance(errors_b.get("r16-A"), ValueError)
+        self.assert_mentions(str(errors_b["r16-A"]), "主测", "is_main")
+        self.assertEqual(results_b.get("r16-B"), "ok",
+                         f"R16(b): concurrent legal draft update failed: {errors_b.get('r16-B')!r}")
+        row_bad = self.db_round(r3, course=c2)
+        self.assertEqual(row_bad["state"], "草稿")
+        self.assertEqual(row_bad["title"], "R16 校验失败草稿", "failed update must roll back")
+        self.assertEqual(json.loads(row_bad["paper_json"])["questions"][0].get("images", []), [])
+        row_good = self.db_round(r4, course=c2)
+        self.assertEqual(row_good["state"], "草稿")
+        self.assertEqual(row_good["title"], "R16_校验成功")
+        self.assertEqual(json.loads(row_good["paper_json"])["questions"][0]["images"], [fname_b],
+                         "R16(b): successful draft lost its image reference")
+        self.assertTrue(dest_b.is_file(),
+                        "R16(b): failed validation deleted the concurrent request's shared asset")
+        self.assertEqual(dest_b.read_bytes(), img_b)
+        self.assertEqual(tree_hashes(self.assets_dir(c2)), {fname_b: sha256_bytes(img_b)},
+                         "R16(b): failed request left an unreferenced orphan or temp file")
