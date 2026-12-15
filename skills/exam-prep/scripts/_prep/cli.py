@@ -1,4 +1,4 @@
-"""exam-prep v0.3 模块化引擎·命令行参数解析与入口。"""
+"""exam-prep v0.4 模块化引擎·命令行参数解析与入口。"""
 import argparse
 import sqlite3
 import sys
@@ -50,7 +50,7 @@ def _leaf(parent, sp_name, func, pos=(), io=False, **opts):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(prog="prep.py", description="exam-prep v0.3 命令行引擎")
+    parser = argparse.ArgumentParser(prog="prep.py", description="exam-prep v0.4 命令行引擎")
     parser.add_argument("--dir", default=".", help="课程目录（默认当前目录）")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -89,7 +89,7 @@ def build_parser():
 
     export = sub.add_parser("export").add_subparsers(dest="export_kind", required=True)
     _leaf(export, "points", cmd_export, out={})
-    _leaf(export, "plan", cmd_export, out={})
+    _leaf(export, "outline", cmd_export, out={})
     _leaf(export, "feedback", cmd_export, round={"required": True}, out={})
     _leaf(export, "mistakes", cmd_export, all=BOOL, html=BOOL, out={})
     return parser

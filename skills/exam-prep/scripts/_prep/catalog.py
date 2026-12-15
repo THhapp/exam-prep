@@ -1,13 +1,12 @@
-"""exam-prep v0.3 模块化引擎·课程、考点与线索命令。"""
+"""exam-prep v0.4 模块化引擎·课程、考点与线索命令。"""
 import json
 import sqlite3
 
 from .derive import derive_all, last_error_for, point_view, recent_questions_for
-from .render import _write_or_raise, fill_template, render_overview_html
+from .render import _write_or_raise, render_root_html
 from .reports import post_commit_sync
 from .store import (
     DDL,
-    EMPTY_ROOT_HTML,
     SCOPES,
     active_round_refs,
     as_choice,
@@ -25,9 +24,12 @@ from .store import (
     parse_id_list,
     point_has_published_history,
     prep_paths,
+    prune_points_from_roadmap,
     read_payload,
     reject_unknown,
+    replace_point_in_roadmap,
     scan_math_warnings,
+    validate_roadmap,
 )
 
 
@@ -44,16 +46,14 @@ def init_course(args):
     conn.row_factory = sqlite3.Row
     try:
         conn.executescript(DDL)
-        conn.execute("PRAGMA user_version = 3")
+        conn.execute("PRAGMA user_version = 4")
         conn.execute("INSERT INTO course(id, name, exam_date, updated_at) VALUES (1, ?, ?, ?)",
                      (name, exam_date, now_utc()))
         conn.commit()
-        overview = render_overview_html(conn)
+        page = render_root_html(conn, paths)
     finally:
         conn.close()
     try:
-        page = fill_template(f"{name} · 待开练", f"{name}　待开练", "", "待开练", "", "", EMPTY_ROOT_HTML,
-                             overview=overview)
         _write_or_raise(paths["root_page"], page, "写入根页")
     except ValueError as exc:
         raise ValueError(f"init 已创建数据库，但{exc}。请执行 `prep round show --html` 重建根页；不要重复运行 init。")
@@ -72,13 +72,19 @@ def cmd_course_show(args):
         print(f"课程：{data['name']}　考试日期：{data['exam_date'] or '未设置'}")
         print(f"偏好：{prefs}")
         print(f"考情：{data['exam_notes'] or '（无）'}")
-        print(f"计划：\n{data['plan_md'] or '（无）'}")
+        roadmap = data["roadmap"]
+        if roadmap:
+            print("轮次纲要：")
+            for i, item in enumerate(roadmap, 1):
+                print(f"R{i} [{item['chapter']}] {item['title']}（{len(item['point_ids'])} 点）— {item['focus']}")
+        else:
+            print("轮次纲要：\n（无）")
     return 0
 
 
 def cmd_course_set(args):
     payload = read_payload(args)
-    reject_unknown(payload, ("name", "exam_date", "exam_notes", "plan_md", "preferences"), "course set")
+    reject_unknown(payload, ("name", "exam_date", "exam_notes", "roadmap", "preferences"), "course set")
     conn, paths = open_db(args.dir)
     warnings = []
     current = course_dict(conn)
@@ -88,13 +94,15 @@ def cmd_course_set(args):
     if "exam_date" in payload:
         v = payload["exam_date"]
         updates["exam_date"] = None if v in (None, "") else parse_exam_date(as_text(v, "exam_date"), "exam_date")
-    for field in ("exam_notes", "plan_md"):
-        if field in payload:
-            v = payload[field]
-            updates[field] = "" if v is None else as_text(v, field)
-    for field in ("name", "exam_notes", "plan_md"):
+    if "exam_notes" in payload:
+        v = payload["exam_notes"]
+        updates["exam_notes"] = "" if v is None else as_text(v, "exam_notes")
+    for field in ("name", "exam_notes"):
         if field in updates:
             scan_math_warnings(updates[field], field, warnings)
+    if "roadmap" in payload:
+        norm = validate_roadmap(conn, payload["roadmap"], warnings)
+        updates["roadmap_json"] = json.dumps(norm, ensure_ascii=False)
     if "preferences" in payload:
         v = payload["preferences"]
         cur_txt = json.dumps(current["preferences"], ensure_ascii=False)
@@ -124,10 +132,12 @@ def cmd_course_set(args):
         ("name" in updates and updates["name"] != current["name"])
         or ("exam_date" in updates and updates["exam_date"] != current["exam_date"]))
     has_valid_points = conn.execute("SELECT 1 FROM points WHERE status = '有效' LIMIT 1").fetchone() is not None
-    summary = f"课程已更新（字段：{', '.join(k for k in updates if k != 'updated_at')}）"
+    summary_fields = ", ".join("roadmap" if k == "roadmap_json" else k for k in updates if k != "updated_at")
+    summary = f"课程已更新（字段：{summary_fields}）"
+    outline_changed = any(k in updates for k in ("name", "exam_date", "exam_notes", "roadmap_json"))
     post_commit_sync(conn, paths, "course set", summary,
                      points=points_meta_changed and (paths["points_md"].exists() or has_valid_points),
-                     plan=True, root=True, no_retry_hint="不要重复提交")
+                     outline=outline_changed, root=True, no_retry_hint="不要重复提交")
     result = {"course": course_dict(conn)}
     if warnings:
         result["warnings"] = warnings
@@ -297,6 +307,7 @@ def cmd_point_update(args):
             if point_has_published_history(conn, pid):
                 raise ValueError(f"{where}：考点 p{pid} 已有已发布历史，禁止以空 criteria 处于 '有效'/'考内'（实质变更请停用旧点并新建）")
         plans.append((pid, new))
+    removed_pids = [pid for pid, new in plans if new["scope"] != "考内" or new["status"] == "已停用"]
     with conn:
         for pid, new in plans:
             conn.execute(
@@ -304,6 +315,7 @@ def cmd_point_update(args):
                 "WHERE id=?",
                 (new["chapter"], new["code"], new["name"], new["criteria"], new["scope"], new["weight"],
                  new["scope_note"], new["source"], new["status"], pid))
+        roadmap_changed = prune_points_from_roadmap(conn, removed_pids, warnings)
     derived_after = derive_all(conn)
     changes = {"passed_to_preliminary": [], "preliminary_to_passed": [], "other": []}
     for pid, _ in plans:
@@ -318,7 +330,8 @@ def cmd_point_update(args):
         else:
             changes["other"].append({"id": pid, "from": old_state, "to": new_state})
     post_commit_sync(conn, paths, "point update", f"已更新 {len(plans)} 个考点",
-                     points=True, root=True, no_retry_hint="不要重复提交")
+                     points=True, outline=roadmap_changed or bool(course_dict(conn)["roadmap"]), root=True,
+                     no_retry_hint="不要重复提交")
     print(json.dumps({"updated": len(plans), "warnings": warnings, "state_changes": changes}, ensure_ascii=False))
     return 0
 
@@ -361,9 +374,11 @@ def cmd_point_split(args):
                  child["scope_note"], child["source"], pid, now))
             new_ids.append(cur.lastrowid)
         conn.execute("UPDATE points SET status = '已拆分' WHERE id = ?", (pid,))
+        roadmap_changed = replace_point_in_roadmap(conn, pid, new_ids)
     post_commit_sync(conn, paths, "point split",
                      f"p{pid} 已拆分为 {', '.join('p' + str(i) for i in new_ids)}",
-                     points=True, plan=bool(affected), root=True, no_retry_hint="不要重复执行 point split")
+                     points=True, outline=roadmap_changed or bool(affected), root=True,
+                     no_retry_hint="不要重复执行 point split")
     result = {"parent_id": pid, "children": new_ids, "affected_clues": affected, "parent_active_causes": parent_causes}
     if warnings:
         result["warnings"] = warnings
@@ -385,11 +400,17 @@ def cmd_point_delete(args):
     for r in conn.execute("SELECT id, paper_json FROM rounds"):
         if any(p == pid for _, p, _ in paper_point_refs(json.loads(r["paper_json"]))):
             raise ValueError(f"考点 p{pid} 已被轮次 r{r['id']} 的卷面引用，禁止删除")
+    warnings = []
     with conn:
+        roadmap_changed = prune_points_from_roadmap(conn, [pid], warnings)
         conn.execute("DELETE FROM points WHERE id = ?", (pid,))
     post_commit_sync(conn, paths, "point delete", f"已删除考点 p{pid}",
-                     points=True, root=True, no_retry_hint="不要重复执行 point delete")
-    print(json.dumps({"deleted": pid}, ensure_ascii=False))
+                     points=True, outline=roadmap_changed, root=True,
+                     no_retry_hint="不要重复执行 point delete")
+    result = {"deleted": pid}
+    if warnings:
+        result["warnings"] = warnings
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
@@ -424,7 +445,7 @@ def cmd_clue_add(args):
                 "VALUES (?, ?, ?, ?, 0, '', ?)", row)
             ids.append(cur.lastrowid)
     post_commit_sync(conn, paths, "clue add", f"已新增线索 {', '.join('c' + str(i) for i in ids)}",
-                     plan=True, root=True,
+                     outline=True, root=True,
                      no_retry_hint="不要重复执行 clue add（可用 `prep clue list` 核对已提交 ID）")
     result = {"added": ids}
     if warnings:
@@ -476,6 +497,6 @@ def cmd_clue_resolve(args):
             conn.execute("UPDATE clues SET resolved = 1, resolution = ? WHERE id = ?", (resolution, cid))
     post_commit_sync(conn, paths, "clue resolve",
                      f"已关闭线索 {', '.join('c' + str(cid) for cid, _ in plans)}",
-                     plan=True, root=True, no_retry_hint="不要重复执行 clue resolve")
+                     outline=True, root=True, no_retry_hint="不要重复执行 clue resolve")
     print(json.dumps({"resolved": [cid for cid, _ in plans]}, ensure_ascii=False))
     return 0
