@@ -1008,6 +1008,12 @@ class HtmlTests(PrepTestCase):
             print_rules = [(media, sel) for media, sel, _ in iter_css_rules(css)
                            if "print" in media.lower()]
             self.assertEqual(print_rules, [], f"{label}: @media print rules present: {print_rules!r}")
+            ov_rules = [(media, sel, decl) for media, sel, decl in iter_css_rules(css)
+                        if "overview-panel" in sel]
+            self.assertTrue(ov_rules, f"{label}: no CSS rule found for .overview-panel")
+            for _media, sel, decl in ov_rules:
+                self.assertNotIn("100vw", decl.lower(),
+                                 f"{label}: .overview-panel must not size with 100vw ({sel}: {decl})")
             return raw, dom, panel
 
         # 1) Root page in 待开练 state (before any point/round).
@@ -1150,6 +1156,37 @@ class HtmlTests(PrepTestCase):
         self.assertIn("0/1", etext2)
         self.assertIn("第2章 全排除", etext2)
         self.assertIn("0/0（1 非考内）", etext2)
+
+        # 6) All-disabled / all-split points: never misreported as 尚未导入考点; 考点.md mirrors the distinction.
+        cd = self.new_course("r19_disabled")
+        d_off, d_split = self.add_points([
+            point_spec("R19 已停用点", chapter="第1章 停用"),
+            point_spec("R19 待拆分点", chapter="第1章 拆分"),
+        ], course=cd)
+        self.update_points([{"id": d_off, "status": "已停用"}], course=cd)
+        split_resp = self.split_point(d_split, [
+            {"name": "R19 拆分子甲", "criteria": "R19 拆分验收甲"},
+            {"name": "R19 拆分子乙", "criteria": "R19 拆分验收乙"},
+        ], course=cd)
+        for child in [norm_id(x) for x in split_resp["children"]]:
+            self.ok_json("point", "delete", str(child), course=cd)
+        cd_dom = parse_html(self.root_page(cd).read_text(encoding="utf-8"))
+        cd_panel = find_by_id(cd_dom, "overview-panel")
+        self.assertIsNotNone(cd_panel, "all-disabled/split: #overview-panel missing")
+        cd_text = cd_panel.visible_text()
+        self.assertNotIn("尚未导入考点", cd_text,
+                         "all-disabled/split points must not be reported as 尚未导入考点")
+        self.assertIn("当前无有效考点（2 个已停用/已拆分）", cd_text)
+        cd_points_md = (cd / "考点.md").read_text(encoding="utf-8")
+        self.assertIn("（当前库内无有效考点；共有 2 个已停用或已拆分考点。）", cd_points_md)
+        self.assertNotIn("尚无有效考点", cd_points_md)
+        self.assertNotIn("prep point import", cd_points_md)
+        # An empty course still reports 尚未导入考点 and the import hint.
+        ce_empty = self.new_course("r19_empty")
+        empty_panel = find_by_id(parse_html(self.root_page(ce_empty).read_text(encoding="utf-8")),
+                                 "overview-panel")
+        self.assertIsNotNone(empty_panel, "empty course: #overview-panel missing")
+        self.assertIn("尚未导入考点", empty_panel.visible_text())
 
     # ------------------------------------------------------------------
     # R20
@@ -1581,3 +1618,110 @@ class HtmlTests(PrepTestCase):
         self.assertIn("R25_PENDING_PROMPT", psheet.visible_text())
         self.assertIsNone(psheet.find(cls="assessment"))
         self.assertIsNone(psheet.find(cls="rubric-box"))
+
+        # --- P2 hardening: rich-text cross-line / multi-backtick / OL reset / 4301-digit pseudo list ---
+        c_rich = self.new_course("r25_rich", course_name="R25 富文本课程", exam_date="2026-12-20")
+        [pr] = self.add_points([point_spec("R25 富文本考点", chapter="第1章 富文本", weight=2)], course=c_rich)
+        huge_ol = "9" * 4301 + ". 超长项"
+        rich_prompt = (
+            "R25_RICH_PROMPT\n"
+            "**重点\n结论**\n\n"
+            "`a\nb`\n\n"
+            "\\(a\nb\\)\n\n"
+            "``a`b``\n\n"
+            "1. a\n2. b\n4. c\n\n"
+            "说明如下\n2024. 年\n\n"
+            + huge_ol
+        )
+        self.draft_and_publish(simple_paper("R25 富文本轮", [
+            part("q1.1", [pt_ref(pr, main=True)], prompt=rich_prompt,
+                 answer="R25_RICH_ANSWER", rubric="R25_RICH_RUBRIC"),
+        ]), course=c_rich)
+        rich_raw = self.root_page(c_rich).read_text(encoding="utf-8")
+        rich_dom = parse_html(rich_raw)
+        rich_section = find_part_section(rich_dom, "q1.1")
+        rich_box = rich_section.find(cls="rich")
+        self.assertIsNotNone(rich_box, "rich: prompt .rich missing")
+        strong = rich_box.find(tag="strong")
+        self.assertIsNotNone(strong, "cross-line **重点\\n结论** must render <strong>")
+        self.assertEqual(strong.text(), "重点结论")
+        self.assertEqual(len(strong.find_all(tag="br")), 1,
+                         "cross-line <strong> must keep the line break as <br>")
+        self.assertIn("<strong>重点<br>结论</strong>", rich_raw)
+        code_map = {c.text(): c for c in rich_box.find_all(tag="code")}
+        self.assertIn("ab", code_map, "cross-line `a\\nb` must render as one <code>")
+        self.assertEqual(len(code_map["ab"].find_all(tag="br")), 1,
+                         "cross-line <code> must keep the line break as <br>")
+        self.assertIn("<code>a<br>b</code>", rich_raw)
+        self.assertIn("a`b", code_map, "multi-backtick ``a`b`` must render <code>a`b</code>")
+        self.assertEqual(code_map["a`b"].find_all(tag="br"), [])
+        self.assertIn("<code>a`b</code>", rich_raw)
+        maths = [n for n in rich_box.descendants() if n.has_class("math")]
+        self.assertTrue(any("a" in m.text() and "b" in m.text() for m in maths),
+                        "cross-line \\(a\\nb\\) must stay a single class=\"math\" span")
+        self.assertIn('<span class="math" data-block="0">a\nb</span>', rich_raw)
+        self.assertNotIn("\\(", rich_box.visible_text())
+        self.assertNotIn("**重点", rich_box.visible_text())
+        ols = rich_box.find_all(tag="ol")
+        self.assertEqual(len(ols), 2, "1. a / 2. b / 4. c must render as two <ol> lists")
+        self.assertNotIn("start", ols[0].attrs)
+        self.assertEqual([li.text().strip() for li in ols[0].find_all(tag="li")], ["a", "b"])
+        self.assertEqual(ols[1].attrs.get("start"), "4")
+        self.assertEqual([li.text().strip() for li in ols[1].find_all(tag="li")], ["c"])
+        self.assertIn('<ol><li>a</li><li>b</li></ol><ol start="4"><li>c</li></ol>', rich_raw)
+        self.assertIn("<p>说明如下<br>2024. 年</p>", rich_raw,
+                      "line-leading 2024. must not be split out as an <ol>")
+        self.assertNotIn("年", "".join(li.text() for ol in ols for li in ol.find_all(tag="li")))
+        self.assertIn("<p>" + huge_ol + "</p>", rich_raw,
+                      "4301-digit pseudo list item must render as a paragraph without raising")
+        self.assertIn("超长项", rich_box.visible_text())
+
+        # --- P2-6: part.key with literal %20 / # / space is percent-encoded in nav hrefs; JS topLinks dim ---
+        c_key = self.new_course("r25_keys", course_name="R25 键编码课程", exam_date="2026-12-20")
+        [kp] = self.add_points([point_spec("R25 特殊键考点", chapter="第1章 键")], course=c_key)
+        key_specs = ["q%20x", "q#1", "q 1"]
+        key_payload = simple_paper("R25 特殊键轮", [
+            part(k, [pt_ref(kp, main=True)], prompt=f"R25_KEY_PROMPT_{i}", answer="A", rubric="R")
+            for i, k in enumerate(key_specs, 1)
+        ])
+        self.draft_and_publish(key_payload, course=c_key)
+        key_raw = self.root_page(c_key).read_text(encoding="utf-8")
+        key_dom = parse_html(key_raw)
+        knav = key_dom.find(tag="nav")
+        self.assertIsNotNone(knav, "key-encoding: nav missing")
+        ksubs = [a for a in knav.find_all(tag="a") if a.has_class("sub")]
+        self.assertEqual([a.attrs.get("href") for a in ksubs],
+                         ["#p-q%2520x", "#p-q%231", "#p-q%201"],
+                         "nav a.sub href must percent-encode literal %, # and spaces")
+        for sid in ("p-q%20x", "p-q#1", "p-q 1"):
+            self.assertIn(f'id="{sid}"', key_raw, f"section id for {sid!r} missing")
+        kjs = all_scripts_text(key_dom)
+        self.assertRegex(kjs, r"topLinks\s*=\s*all\(\s*['\"]nav a:not\(\.sub\)['\"]\s*\)")
+        self.assertRegex(kjs, r"skippedArts\.add\(q\.id\)")
+        self.assertRegex(
+            kjs,
+            r"for\s*\(const a of topLinks\)\s*a\.classList\.toggle\(\s*['\"]is-dim['\"]\s*,"
+            r"\s*skippedArts\.has\(anchorId\(a\)\)\s*\)",
+            "top-level nav links must dim when their article is skipped")
+        self.assertRegex(kjs, r"q\.classList\.toggle\(\s*['\"]skip['\"]\s*,\s*skip\s*\)")
+        self.assertIn("decodeURIComponent(a.hash.slice(1))", kjs)
+
+        # --- P2-13: 1/8 = 12.5% must round half up to 13% (not banker's 12%) ---
+        c_pct = self.new_course("r25_pct", course_name="R25 舍入课程", exam_date="2026-12-20")
+        pct_pts = self.add_points([
+            point_spec(f"R25 舍入考点 {i}", chapter="第1章 舍入", code=f"P{i}", weight=2)
+            for i in range(1, 9)
+        ], course=c_pct)
+        pct_rid, _, _ = self.draft_and_publish(simple_paper("R25 舍入轮", [
+            part("q1.1", [pt_ref(pct_pts[0], main=True)], prompt="R25_PCT_PROMPT",
+                 answer="A", rubric="R"),
+        ]), course=c_pct)
+        self.grade(pct_rid, [gpart("q1.1", [res(pct_pts[0], "全对")],
+                                   answer_text="作", analysis_md="析")], course=c_pct)
+        pct_dom = parse_html(self.root_page(c_pct).read_text(encoding="utf-8"))
+        pct_panel = find_by_id(pct_dom, "overview-panel")
+        self.assertIsNotNone(pct_panel, "percent: #overview-panel missing")
+        self.assertEqual(pct_panel.find(cls="ov-pct").text().strip(), "13%",
+                         "1/8 = 12.5% must display 13% (standard half-up rounding)")
+        self.assertIn("已过 1 / 考内 8", pct_panel.visible_text())
+        self.assertEqual(find_by_id(pct_dom, "overview-btn").find(cls="ov-ratio").text().strip(), "1/8")
