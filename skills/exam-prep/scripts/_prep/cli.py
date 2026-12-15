@@ -50,7 +50,7 @@ def _leaf(parent, sp_name, func, pos=(), io=False, **opts):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(prog="prep.py", description="exam-prep v0.3 单文件引擎")
+    parser = argparse.ArgumentParser(prog="prep.py", description="exam-prep v0.3 命令行引擎")
     parser.add_argument("--dir", default=".", help="课程目录（默认当前目录）")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

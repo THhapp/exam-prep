@@ -1823,3 +1823,54 @@ class CliTests(PrepTestCase):
         self.assertEqual(tree_hashes(assets_dir), assets_before,
                          "rejected grade left an orphan asset file")
         self.assertFalse((assets_dir / a_name).exists())
+
+    # ------------------------------------------------------------------
+    # R10
+    # ------------------------------------------------------------------
+    def test_R10_prep_entry_safe_path_and_cwd_hijack_resistance(self):
+        """R10: prep.py entry pins scripts dir first on sys.path; cwd shadow _prep/_prep.py cannot hijack under -P+PYTHONPATH or -I."""
+        hostile = self.tmp / "r10_hostile"
+        hostile.mkdir()
+        hijack_code = (
+            "import sys\n"
+            "sys.stderr.write('HIJACK\\n')\n"
+            "sys.exit(77)\n"
+        )
+        write_bytes(hostile / "_prep" / "__init__.py", hijack_code.encode("utf-8"))
+        write_bytes(hostile / "_prep.py", hijack_code.encode("utf-8"))
+        scripts_dir = PREP_SCRIPT.parent
+        base_env = os.environ.copy()
+        base_env["PYTHONUTF8"] = "1"
+        base_env["PYTHONIOENCODING"] = "utf-8"
+
+        def run(flags, env, cwd):
+            cmd = [sys.executable, *flags, str(PREP_SCRIPT), "guide", "--json"]
+            proc = subprocess.run(
+                cmd, cwd=str(cwd), env=env, capture_output=True,
+                encoding="utf-8", errors="replace", timeout=120,
+            )
+            return cmd, proc
+
+        # (a) -P with PYTHONPATH listing hostile cwd before the scripts dir.
+        env_a = dict(base_env)
+        env_a["PYTHONPATH"] = os.pathsep.join([str(hostile), str(scripts_dir)])
+        cmd, proc = run(["-P"], env_a, hostile)
+        self.assertEqual(
+            proc.returncode, 0,
+            f"prep entry hijacked under -P+PYTHONPATH\ncmd={cmd}\n"
+            f"stdout={proc.stdout[:1000]!r}\nstderr={proc.stderr[:1000]!r}",
+        )
+        self.assertNotIn("HIJACK", proc.stderr)
+        data_a = json.loads(proc.stdout)
+        self.assertEqual(data_a.get("phase"), "all")
+
+        # (b) -I (isolated mode: ignores PYTHON* env and drops cwd from sys.path) from hostile cwd.
+        cmd, proc = run(["-I"], base_env, hostile)
+        self.assertEqual(
+            proc.returncode, 0,
+            f"prep entry hijacked under -I\ncmd={cmd}\n"
+            f"stdout={proc.stdout[:1000]!r}\nstderr={proc.stderr[:1000]!r}",
+        )
+        self.assertNotIn("HIJACK", proc.stderr)
+        data_b = json.loads(proc.stdout)
+        self.assertEqual(data_b.get("phase"), "all")

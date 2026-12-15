@@ -14,7 +14,6 @@ KATEX_PATH = SCRIPT_DIR / "vendor" / "katex.min.js"
 
 SCOPES = ("考内", "了解", "不考")
 WEIGHTS = (1, 2, 3)
-POINT_STATUS = ("有效", "已拆分", "已停用")
 RESULTS = ("全对", "粗心", "有错", "非独立", "未做", "废题")
 CAUSES = ("记忆", "原理", "方法", "审题", "计算", "漏写")
 ABILITY = ("记忆", "原理", "方法")
