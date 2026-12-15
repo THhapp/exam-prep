@@ -1,6 +1,7 @@
 """T10-T13, T15-T17 and A01-A04, A09-A13: CLI contracts, validation and artifacts."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import io
@@ -445,57 +446,94 @@ class CliTests(PrepTestCase):
     # T16
     # ------------------------------------------------------------------
     def test_T16_images_copied_to_assets_and_survive_source_delete(self):
-        """T16: question image and multi-page answer_refs are SHA-copied into assets and survive source deletion."""
+        """T16: question image + multi-page answer_refs are SHA-copied to assets, survive delete, and Scheme A gates HTML inline."""
         c = self.new_course("t16")
         [pid] = self.add_points([point_spec("图片考点", weight=2)], course=c)
         src_dir = self.tmp / "t16_src"
         q_bytes = unique_png_bytes(161)
         p1_bytes = unique_png_bytes(162)
         p2_bytes = unique_jpg_bytes(163)
+        p3_bytes = unique_png_bytes(164)
+        p4_bytes = unique_jpg_bytes(165)
         q_src = write_bytes(src_dir / "question.png", q_bytes)
         p1_src = write_bytes(src_dir / "page1.png", p1_bytes)
         p2_src = write_bytes(src_dir / "page2.jpg", p2_bytes)
+        p3_src = write_bytes(src_dir / "pure_page1.png", p3_bytes)
+        p4_src = write_bytes(src_dir / "pure_page2.jpg", p4_bytes)
 
         q_name = sha256_bytes(q_bytes)[:16] + ".png"
         p1_name = sha256_bytes(p1_bytes)[:16] + ".png"
         p2_name = sha256_bytes(p2_bytes)[:16] + ".jpg"
+        p3_name = sha256_bytes(p3_bytes)[:16] + ".png"
+        p4_name = sha256_bytes(p4_bytes)[:16] + ".jpg"
 
         payload = simple_paper("T16 图片轮", [
-            part("q1.1", [pt_ref(pid, main=True)], prompt="看图作答", answer="A", rubric="R"),
+            part("q1.1", [pt_ref(pid, main=True)], prompt="看图作答（有文字作答）", answer="A1", rubric="R1"),
+            part("q1.2", [pt_ref(pid, main=True)], prompt="看图作答（纯图无文字）", answer="A2", rubric="R2"),
         ], images=[q_src.as_posix()])
         rid, d, _ = self.draft_and_publish(payload, course=c)
         self.assertIn("warnings", d)
-        self.grade(rid, [gpart("q1.1", [res(pid, "全对")],
-                               answer_text="作答", analysis_md="解析",
-                               answer_refs=[p1_src.as_posix(), p2_src.as_posix()])], course=c)
+        self.grade(rid, [
+            gpart("q1.1", [res(pid, "全对")], answer_text="作答", analysis_md="解析",
+                  answer_refs=[p1_src.as_posix(), p2_src.as_posix()]),
+            gpart("q1.2", [res(pid, "全对")], answer_text="", analysis_md="纯图解析",
+                  answer_refs=[p3_src.as_posix(), p4_src.as_posix()]),
+        ], course=c)
 
         assets = self.assets_dir(c)
-        for name, data in ((q_name, q_bytes), (p1_name, p1_bytes), (p2_name, p2_bytes)):
+        for name, data in ((q_name, q_bytes), (p1_name, p1_bytes), (p2_name, p2_bytes),
+                           (p3_name, p3_bytes), (p4_name, p4_bytes)):
             f = assets / name
             self.assertTrue(f.is_file(), f"asset {name} missing; assets={list(assets.iterdir())}")
             self.assertEqual(f.read_bytes(), data)
 
         # Delete all source images; show/pages must still resolve them from assets.
         shutil.rmtree(src_dir)
-        shown = self.show(rid, course=c)
-        dump = json_text(shown)
-        self.assertIn(q_name, dump)
-        self.assertIn(p1_name, dump)
-        self.assertIn(p2_name, dump)
-        rows = shown.get("existing_grades") or []
-        q11_rows = [r for r in rows if (r.get("part_key") or r.get("part")) == "q1.1"]
-        self.assertTrue(q11_rows, f"existing_grades missing q1.1: {rows!r}")
-        for row in q11_rows:
-            refs = grade_row_value(row, "answer_refs")
-            if isinstance(refs, str):
-                refs = parse_json_col(refs)
-            self.assertEqual(list(refs or []), [p1_name, p2_name])
+        expected_refs = {"q1.1": [p1_name, p2_name], "q1.2": [p3_name, p4_name]}
+        for label, shown in (("show", self.show(rid, course=c)),
+                             ("show --for-grade", self.show(rid, "--for-grade", course=c))):
+            dump = json_text(shown)
+            for name in (q_name, p1_name, p2_name, p3_name, p4_name):
+                self.assertIn(name, dump, f"{label}: asset name {name} missing from show JSON")
+            rows = shown.get("existing_grades") or []
+            for pkey, want_refs in expected_refs.items():
+                part_rows = [r for r in rows if (r.get("part_key") or r.get("part")) == pkey]
+                self.assertTrue(part_rows, f"{label}: existing_grades missing {pkey}: {rows!r}")
+                for row in part_rows:
+                    refs = grade_row_value(row, "answer_refs")
+                    if isinstance(refs, str):
+                        refs = parse_json_col(refs)
+                    self.assertEqual(list(refs or []), want_refs,
+                                     f"{label}: {pkey} answer_refs mismatch")
+
+        # DB answer_refs_json keeps both pages for each part.
+        db_refs = {}
+        for row in self.db_grades(rid, course=c):
+            db_refs[row["part_key"]] = parse_json_col(row["answer_refs_json"])
+        self.assertEqual(db_refs.get("q1.1"), [p1_name, p2_name])
+        self.assertEqual(db_refs.get("q1.2"), [p3_name, p4_name])
 
         for path in (self.view_page(rid, c), self.root_page(c)):
             dom = parse_html(path.read_text(encoding="utf-8"))
             decoded = decoded_images(dom)
-            for label, data in (("question", q_bytes), ("page1", p1_bytes), ("page2", p2_bytes)):
-                self.assertIn(data, decoded, f"{label} image bytes not inlined in {path.name}")
+            self.assertIn(q_bytes, decoded, f"question image bytes not inlined in {path.name}")
+            # Scheme A: q1.1 has answer_text -> its two answer pages are NOT inlined.
+            s11 = find_part_section(dom, "q1.1")
+            self.assertNotIn(p1_bytes, decoded,
+                             f"text-bearing q1.1 must not inline page1 in {path.name}")
+            self.assertNotIn(p2_bytes, decoded,
+                             f"text-bearing q1.1 must not inline page2 in {path.name}")
+            self.assertNotIn(p1_bytes, decoded_images(s11))
+            self.assertNotIn(p2_bytes, decoded_images(s11))
+            # Pure-image q1.2 (answer_text="") still inlines both answer pages.
+            s12 = find_part_section(dom, "q1.2")
+            s12_decoded = decoded_images(s12)
+            self.assertIn(p3_bytes, decoded, f"pure-image page1 not inlined in {path.name}")
+            self.assertIn(p4_bytes, decoded, f"pure-image page2 not inlined in {path.name}")
+            self.assertIn(p3_bytes, s12_decoded,
+                          f"pure-image page1 not inside q1.2 section in {path.name}")
+            self.assertIn(p4_bytes, s12_decoded,
+                          f"pure-image page2 not inside q1.2 section in {path.name}")
             for img in dom.find_all(tag="img"):
                 src = img.attrs.get("src")
                 if src is None:
@@ -1017,14 +1055,20 @@ class CliTests(PrepTestCase):
         for col in ("publish_seq", "published_at", "graded_at"):
             self.assertEqual(after_round[col], before_round[col])
 
-        # views/r1.html still has both answer pages inline and matches regraded evidence.
+        # views/r1.html still exposes regraded evidence; Scheme A: q1.1 has answer_text,
+        # so its answer_refs pages are no longer inlined as base64 in the HTML.
         view_txt = self.view_page(r1, c).read_text(encoding="utf-8")
         for marker in ("ORIGINAL_ANSWER_X_A09", "REGRADE_ANALYSIS_Y_A09",
                        "EFFECTIVE_STD_ANSWER_A09", "错因：计算"):
             self.assertIn(marker, view_txt)
         decoded = decoded_images(parse_html(view_txt))
-        self.assertIn(p1_bytes, decoded)
-        self.assertIn(p2_bytes, decoded)
+        self.assertNotIn(p1_bytes, decoded,
+                         "Scheme A: text-bearing part must not inline answer page 1")
+        self.assertNotIn(p2_bytes, decoded,
+                         "Scheme A: text-bearing part must not inline answer page 2")
+        for name in refs:
+            self.assertTrue((self.assets_dir(c) / name).is_file(),
+                            f"answer attachment asset {name} lost after regrade")
 
         # r2 resolves point A; r3 adds an unresolved mistake on D.
         r2, _, _ = self.draft_and_publish(
@@ -2524,3 +2568,215 @@ class CliTests(PrepTestCase):
                          "R16(d): unreferenced request-only asset must be cleaned up")
         self.assertEqual(tree_hashes(self.assets_dir(c4)), {fname_shared_d: sha256_bytes(img_shared_d)},
                          "R16(d): assets dir must keep only the referenced asset (no orphan/temp)")
+
+    # ------------------------------------------------------------------
+    # R17
+    # ------------------------------------------------------------------
+    def test_R17_auto_points_and_plan_md_sync_and_out_guard(self):
+        """R17: point import/course set/clue add/grade auto-sync 考点.md/计划.md; --out protects both."""
+        c = self.new_course("r17", course_name="自动同步课程", exam_date="2026-12-20")
+        points_md_path = c / "考点.md"
+        plan_md_path = c / "计划.md"
+        p_pass, p_prelim, p_retest, _p_na, _p_known = self.add_points([
+            point_spec("已过考点", chapter="第1章 基础", code="1.1", weight=2,
+                       criteria="能独立完成「已过考点」\n并给出可验证结果。"),
+            point_spec("初步考点", chapter="第1章 基础", code="1.2", weight=3),
+            point_spec("复测考点", chapter="第1章 基础", code="1.3", weight=2),
+            point_spec("不考考点", chapter="第2章 扩展", scope="不考", scope_note="超纲不考"),
+            point_spec("了解考点", chapter="第2章 扩展", scope="了解", scope_note="仅需了解"),
+        ], course=c)
+        self.assertTrue(points_md_path.is_file(), "point import must auto-generate 考点.md")
+        md = points_md_path.read_text(encoding="utf-8")
+        self.assertIn("自动同步课程 · 考点", md)
+        self.assertIsNone(re.search(r"^\s*\|.*\|\s*$", md, flags=re.M),
+                          "考点.md must not contain wide tables")
+        self.assertNotRegex(md, r"^\s*\|?\s*:?-{3,}")
+        self.assertIn("考内总计 3 · 已过 0 · 初步过 0 · 待复测 0 · 未测 3", md)
+        self.assertIn("## 第1章 基础（已过 0 / 考内 3）", md)
+        self.assertIn("## 第2章 扩展（已过 0 / 考内 0）", md)
+        self.assertIn("- [ ] **1.1 已过考点**", md)
+        self.assertIn("  > 能独立完成「已过考点」 并给出可验证结果。", md)
+        self.assertNotIn("能独立完成「已过考点」\n", md,
+                         "criteria newlines must be collapsed to a single line")
+        self.assertIn("~~**不考考点**~~ · 不考（超纲不考）", md)
+        self.assertIn("~~**了解考点**~~ · 了解（仅需了解）", md)
+
+        # course set + clue add auto-create/update 计划.md.
+        self.course_set({
+            "plan_md": "PLAN_R17 第1周复习计划",
+            "exam_notes": "NOTES_R17 闭卷笔试",
+            "preferences": ["PREF_R17 每次三问"],
+        }, course=c)
+        self.assertTrue(plan_md_path.is_file(), "course set must auto-generate 计划.md")
+        plan = plan_md_path.read_text(encoding="utf-8")
+        self.assertIn("自动同步课程 · 计划与考情", plan)
+        self.assertIn("## 复习计划", plan)
+        self.assertIn("PLAN_R17 第1周复习计划", plan)
+        self.assertIn("## 考情与口径", plan)
+        self.assertIn("NOTES_R17 闭卷笔试", plan)
+        self.assertIn("## 练习偏好", plan)
+        self.assertIn("- PREF_R17 每次三问", plan)
+
+        [cid] = self.clue_add([
+            {"content": "CLUE_R17 范围待确认", "chapter": "第1章 基础", "source": "课堂"},
+        ], course=c)
+        plan = plan_md_path.read_text(encoding="utf-8")
+        self.assertIn("## 待处理线索", plan)
+        self.assertIn("- [第1章 基础] CLUE_R17 范围待确认（来源：课堂）", plan)
+
+        # round grade refreshes 考点.md in realtime: [x] / 初步过 / 待复测（错因：...）.
+        payload = simple_paper("R17 同步轮", [
+            part("q1.1", [pt_ref(p_pass, main=True)], prompt="R17 已过", answer="A1", rubric="R1"),
+            part("q1.2", [pt_ref(p_prelim, main=True)], prompt="R17 初步", answer="A2", rubric="R2"),
+            part("q1.3", [pt_ref(p_retest, main=True)], prompt="R17 复测", answer="A3", rubric="R3"),
+        ])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        self.grade(rid, [
+            gpart("q1.1", [res(p_pass, "全对")], answer_text="作答一", analysis_md="解析一"),
+            gpart("q1.2", [res(p_prelim, "全对")], answer_text="作答二", analysis_md="解析二"),
+            gpart("q1.3", [res(p_retest, "有错", ["原理"])], answer_text="作答三", analysis_md="解析三"),
+        ], course=c)
+        md = points_md_path.read_text(encoding="utf-8")
+        self.assertIn("考内总计 3 · 已过 1 · 初步过 1 · 待复测 1 · 未测 0", md)
+        self.assertIn("## 第1章 基础（已过 1 / 考内 3）", md)
+        self.assertIn("- [x] **1.1 已过考点** · 已过 · 权重 2", md)
+        self.assertIn("- [ ] **1.2 初步考点** · 初步过（核心二验）· 权重 3", md)
+        self.assertIn("- [ ] **1.3 复测考点** · 待复测（错因：原理）· 权重 2", md)
+        self.assertIsNone(re.search(r"^\s*\|.*\|\s*$", md, flags=re.M),
+                          "考点.md must stay table-free after grade")
+
+        # clue resolve removes the clue from 计划.md.
+        self.clue_resolve([{"id": cid, "resolution": "已确认范围"}], course=c)
+        plan = plan_md_path.read_text(encoding="utf-8")
+        self.assertNotIn("CLUE_R17 范围待确认", plan)
+        self.assertNotIn("## 待处理线索", plan)
+        self.assertIn("PLAN_R17 第1周复习计划", plan)
+
+        # --out protection: both 考点.md and 计划.md (and ./ variants) rejected, hashes unchanged.
+        protected = {
+            points_md_path: sha256_file(points_md_path),
+            plan_md_path: sha256_file(plan_md_path),
+        }
+        for args in (
+            ["export", "points", "--out", "考点.md"],
+            ["export", "points", "--out", "./考点.md"],
+            ["export", "plan", "--out", "计划.md"],
+            ["export", "plan", "--out", "./计划.md"],
+        ):
+            with self.subTest(args=args):
+                r = self.expect_fail(*args, course=c, cwd=c)
+                self.assertEqual(r.returncode, 1)
+                self.assertTrue(r.stderr.strip())
+        for path, before in protected.items():
+            self.assertEqual(sha256_file(path), before,
+                             f"protected markdown mutated by export --out: {path.name}")
+
+    # ------------------------------------------------------------------
+    # R18
+    # ------------------------------------------------------------------
+    def test_R18_choice_a_answer_images_no_bloat(self):
+        """R18: Scheme A inlines no shared answer image for 11 text parts while keeping the pure-image answer inline."""
+        c = self.new_course("r18")
+        [pid] = self.add_points([point_spec("R18 答卷图考点", weight=2)], course=c)
+        src_dir = self.tmp / "r18_src"
+        shared_bytes = unique_png_bytes(1801) + b"\x00" * 150000
+        pure_bytes = unique_png_bytes(1802)
+        shared_src = write_bytes(src_dir / "shared_answer.png", shared_bytes)
+        pure_src = write_bytes(src_dir / "pure_answer.png", pure_bytes)
+        shared_name = sha256_bytes(shared_bytes)[:16] + ".png"
+        pure_name = sha256_bytes(pure_bytes)[:16] + ".png"
+        shared_b64 = base64.b64encode(shared_bytes).decode("ascii")
+
+        text_keys = [f"q1.{i}" for i in range(1, 12)]
+        pure_key = "q1.12"
+        all_keys = text_keys + [pure_key]
+        parts_payload = [
+            part(k, [pt_ref(pid, main=True)], prompt=f"R18 设问 {k}", answer=f"ANS_{k}", rubric=f"RUB_{k}")
+            for k in all_keys
+        ]
+        rid, _, _ = self.draft_and_publish(simple_paper("R18 答卷图轮", parts_payload), course=c)
+        grade_parts = [
+            gpart(k, [res(pid, "全对")], answer_text=f"文字作答 {k}",
+                  answer_refs=[shared_src.as_posix()], analysis_md=f"解析 {k}")
+            for k in text_keys
+        ]
+        grade_parts.append(gpart(pure_key, [res(pid, "全对")], answer_text="",
+                                 answer_refs=[pure_src.as_posix()], analysis_md="纯图解析"))
+        self.grade(rid, grade_parts, course=c)
+
+        # assets keep both referenced files exactly.
+        assets = self.assets_dir(c)
+        self.assertEqual((assets / shared_name).read_bytes(), shared_bytes)
+        self.assertEqual((assets / pure_name).read_bytes(), pure_bytes)
+
+        for label, path in (("练习.html", self.root_page(c)),
+                            ("views/r1.html", self.view_page(rid, c))):
+            with self.subTest(page=label):
+                raw_bytes = path.read_bytes()
+                raw = raw_bytes.decode("utf-8")
+                self.assertNotIn(shared_b64, raw,
+                                 f"{label}: shared answer PNG base64 must not be inlined")
+                dom = parse_html(raw)
+                decoded = decoded_images(dom)
+                self.assertNotIn(shared_bytes, decoded,
+                                 f"{label}: shared answer PNG must not be inlined for text parts")
+                self.assertEqual(decoded.count(pure_bytes), 1,
+                                 f"{label}: pure-image answer PNG must be inlined exactly once")
+                self.assertLess(
+                    len(raw_bytes), 11 * len(shared_bytes),
+                    f"{label}: page must be far smaller than 11x the shared image bytes")
+                self.assertLess(
+                    len(raw_bytes), 4 * len(shared_bytes),
+                    f"{label}: page size shows shared-image bloat: {len(raw_bytes)} bytes vs "
+                    f"11 x {len(shared_bytes)}")
+                s_pure = find_part_section(dom, pure_key)
+                self.assertIn(pure_bytes, decoded_images(s_pure),
+                              f"{label}: pure-image answer not in {pure_key} section")
+                for k in text_keys:
+                    sec = find_part_section(dom, k)
+                    self.assertNotIn(shared_bytes, decoded_images(sec),
+                                     f"{label}: text part {k} inlined the shared answer image")
+
+        # assets/ and round show --for-grade retain every attachment reference.
+        self.assertTrue((assets / shared_name).is_file())
+        self.assertTrue((assets / pure_name).is_file())
+        shown = self.show(rid, "--for-grade", course=c)
+        rows = shown.get("existing_grades") or []
+        refs_by_part = {}
+        for row in rows:
+            pkey = row.get("part_key") or row.get("part")
+            refs = grade_row_value(row, "answer_refs")
+            if isinstance(refs, str):
+                refs = parse_json_col(refs)
+            refs_by_part[pkey] = list(refs or [])
+        self.assertEqual(set(refs_by_part), set(all_keys),
+                         f"show --for-grade must keep all 12 parts' grade rows: {sorted(refs_by_part)}")
+        for k in text_keys:
+            self.assertEqual(refs_by_part[k], [shared_name], f"{k} refs not retained")
+        self.assertEqual(refs_by_part[pure_key], [pure_name], "pure-image refs not retained")
+        dump = json_text(shown)
+        self.assertIn(shared_name, dump)
+        self.assertIn(pure_name, dump)
+
+    # ------------------------------------------------------------------
+    # R21
+    # ------------------------------------------------------------------
+    def test_R21_guide_grade_lists_verdict_and_cause_enums(self):
+        """R21: guide grade --json lists all 6 verdicts and all 6 causes for both first grade and regrade."""
+        c = self.new_course("r21")
+        data = self.ok_json("guide", "grade", "--json", course=c)
+        fields = data.get("fields")
+        self.assertIsInstance(fields, dict, f"guide grade --json fields must be a mapping: {data!r}")
+        verdicts = ("全对", "粗心", "有错", "非独立", "未做", "废题")
+        causes = ("记忆", "原理", "方法", "审题", "计算", "漏写")
+        for key in ("round grade 首次", "round grade 改判"):
+            with self.subTest(field=key):
+                self.assertIn(key, fields, f"guide grade --json missing field entry {key!r}")
+                spec = fields[key]
+                blob = json.dumps(spec, ensure_ascii=False)
+                if isinstance(spec, (list, tuple)) and len(spec) >= 3 and isinstance(spec[2], str):
+                    blob += "\n" + spec[2]
+                for token in verdicts:
+                    self.assertIn(token, blob, f"{key}: missing verdict enum {token!r}")
+                for token in causes:
+                    self.assertIn(token, blob, f"{key}: missing cause enum {token!r}")
