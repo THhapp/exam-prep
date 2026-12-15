@@ -1,6 +1,7 @@
 """T10-T13, T15-T17 and A01-A04, A09-A13: CLI contracts, validation and artifacts."""
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import copy
@@ -558,7 +559,12 @@ class CliTests(PrepTestCase):
         self.assertEqual(list(empty.iterdir()), [])
         rt = self.run_cli("status", course=empty)
         self.assertEqual(rt.returncode, 0)
-        self.assertIn("init", rt.stdout)
+        self.assertIn(
+            "尚未建库（未找到 _agent/prep/prep.db）。默认先核对材料与考试范围，获确认或明确授权后再初始化。",
+            rt.stdout,
+        )
+        self.assertFalse((empty / "_agent").exists(), "text status on uninitialized course must not create DB")
+        self.assertEqual(list(empty.iterdir()), [])
 
         c = self.new_course("t17")
         [pid] = self.add_points([point_spec("红线考点")], course=c)
@@ -1502,8 +1508,10 @@ class CliTests(PrepTestCase):
         mutual = self.tmp / "mutual_out.md"
         mutual.write_bytes(b"MUTUAL_SENTINEL\n")
         mutual_hash = sha256_file(mutual)
-        r = self.expect_fail("export", "mistakes", "--html", "--out", str(mutual), course=c, cwd=c)
-        self.assert_mentions(r.combined, "--html", "--out", "互斥")
+        r = self.expect_fail("export", "mistakes", "--html", "--out", str(mutual), course=c, cwd=c,
+                             expect_code=2)
+        self.assertIn("--html", r.stderr, fmt_cli(r))
+        self.assertIn("--out", r.stderr, fmt_cli(r))
         self.assertEqual(sha256_file(mutual), mutual_hash)
 
         # Legal custom paths succeed (absolute outside course + explicit subdir path).
@@ -2392,7 +2400,7 @@ class CliTests(PrepTestCase):
         root_dom = parse_html(self.root_page(c1).read_text(encoding="utf-8"))
         self.assertIn(img_a, decoded_images(root_dom),
                       "R16(a): published root page must still inline the shared PNG")
-        self.assertNotIn("附件缺失", root_dom.visible_text())
+        self.assertNotIn("无法显示", root_dom.visible_text())
 
         # (b) A legal-draft update that fails validation (no main point) races B's valid update on another draft.
         c2 = self.new_course("r16_b")
@@ -2606,25 +2614,27 @@ class CliTests(PrepTestCase):
         c = self.new_course("r17", course_name="自动同步课程", exam_date="2026-12-20")
         points_md_path = c / "考点.md"
         outline_md_path = c / "备考纲要.md"
-        p_pass, p_prelim, p_retest, _p_na, _p_known = self.add_points([
+        p_pass, p_prelim, p_retest, _p_na, _p_known, p_obj = self.add_points([
             point_spec("已过考点", chapter="第1章 基础", code="1.1", weight=2,
                        criteria="能独立完成「已过考点」\n并给出可验证结果。"),
             point_spec("初步考点", chapter="第1章 基础", code="1.2", weight=3),
             point_spec("复测考点", chapter="第1章 基础", code="1.3", weight=2),
             point_spec("不考考点", chapter="第2章 扩展", scope="不考", scope_note="超纲不考"),
             point_spec("了解考点", chapter="第2章 扩展", scope="了解", scope_note="仅需了解"),
+            point_spec("客观考点", chapter="第1章 基础", code="1.4", weight=2),
         ], course=c)
         self.assertTrue(points_md_path.is_file(), "point import must auto-generate 考点.md")
         md = points_md_path.read_text(encoding="utf-8")
         self.assertIn("# 自动同步课程 · 考点", md)
-        self.assertIn("> 考内总计 3 · 已过 0 · 初步过 0 · 待复测 0 · 未测 3 · 目标考试日：2026-12-20", md)
-        self.assertIn("## 第1章 基础（已过 0 / 考内 3）", md)
+        self.assertIn("> 考内总计 4 · 已过 0 · 初步过 0 · 待复测 0 · 未测 4 · 目标考试日：2026-12-20", md)
+        self.assertIn("## 第1章 基础（已过 0 / 考内 4）", md)
         self.assertIn("## 第2章 扩展（已过 0 / 考内 0）", md)
         self.assertIn("| 编号 | 考点 | 状态 | 权重 |", md)
         self.assertIn("| --- | --- | --- | --- |", md)
         self.assertIn("| 1.1 | 已过考点 | 未测 | 2 |", md)
         self.assertIn("| 1.2 | 初步考点 | 未测 | 3 |", md)
         self.assertIn("| 1.3 | 复测考点 | 未测 | 2 |", md)
+        self.assertIn("| 1.4 | 客观考点 | 未测 | 2 |", md)
         # v0.4: 考点.md never renders criteria content nor old indented "> criteria" quote blocks.
         self.assertNotIn("能独立完成「已过考点」", md)
         for line in md.splitlines():
@@ -2654,7 +2664,7 @@ class CliTests(PrepTestCase):
         self.assertIn("## 轮次预安排", plan)
         self.assertIn("| 序 | 章节 | 轮次主题 | 目标考点 | 题型侧重 | 当前进度 |", plan)
         self.assertIn("| --- | --- | --- | --- | --- | --- |", plan)
-        self.assertIn("| R1 | 第1章 基础 | 基础轮 | 1.1、1.2、1.3 | 打基础 | 0/3 未测 |", plan)
+        self.assertIn("| R1 | 第1章 基础 | 基础轮 | 1.1、1.2、1.3 | 打基础 | 已过 0/3（全部未测） |", plan)
         self.assertNotIn("练习偏好", plan)
         self.assertNotIn("PREF_R17 每次三问", plan)
 
@@ -2669,26 +2679,34 @@ class CliTests(PrepTestCase):
         self.assertNotIn("## 待处理线索", plan)
         self.assertNotIn("## 复习计划", plan)
 
-        # round grade refreshes 考点.md in realtime: ✅ 已过 / 初步过（核心二验） / 待复测（原理）.
+        # round grade refreshes 考点.md in realtime: ✅ 已过 / 初步过（重点需再过一轮）/ 初步过（客观题需再验）/ 待复测（原理）.
         payload = simple_paper("R17 同步轮", [
             part("q1.1", [pt_ref(p_pass, main=True)], prompt="R17 已过", answer="A1", rubric="R1"),
             part("q1.2", [pt_ref(p_prelim, main=True)], prompt="R17 初步", answer="A2", rubric="R2"),
             part("q1.3", [pt_ref(p_retest, main=True)], prompt="R17 复测", answer="A3", rubric="R3"),
+            part("q1.4", [pt_ref(p_obj, main=True, objective=True)], prompt="R17 客观", answer="A4", rubric="R4"),
         ])
         rid, _, _ = self.draft_and_publish(payload, course=c)
         self.grade(rid, [
             gpart("q1.1", [res(p_pass, "全对")], answer_text="作答一", analysis_md="解析一"),
             gpart("q1.2", [res(p_prelim, "全对")], answer_text="作答二", analysis_md="解析二"),
             gpart("q1.3", [res(p_retest, "有错", ["原理"])], answer_text="作答三", analysis_md="解析三"),
+            gpart("q1.4", [res(p_obj, "全对")], answer_text="作答四", analysis_md="解析四"),
         ], course=c)
         md = points_md_path.read_text(encoding="utf-8")
-        self.assertIn("> 考内总计 3 · 已过 1 · 初步过 1 · 待复测 1 · 未测 0 · 目标考试日：2026-12-20", md)
-        self.assertIn("## 第1章 基础（已过 1 / 考内 3）", md)
+        self.assertIn("> 考内总计 4 · 已过 1 · 初步过 2 · 待复测 1 · 未测 0 · 目标考试日：2026-12-20", md)
+        self.assertIn("## 第1章 基础（已过 1 / 考内 4）", md)
         self.assertIn("| 1.1 | 已过考点 | ✅ 已过 | 2 |", md)
-        self.assertIn("| 1.2 | 初步考点 | 初步过（核心二验） | 3 |", md)
+        self.assertIn("| 1.2 | 初步考点 | 初步过（重点需再过一轮） | 3 |", md)
         self.assertIn("| 1.3 | 复测考点 | 待复测（原理） | 2 |", md)
+        self.assertIn("| 1.4 | 客观考点 | 初步过（客观题需再验） | 2 |", md)
+        self.assertNotIn("核心二验", md, "考点.md must render human-readable preliminary labels, not internal codes")
+        self.assertNotIn("客观二验", md, "考点.md must render human-readable preliminary labels, not internal codes")
+        st_prelim = {norm_id(it["id"]): it for it in self.status(course=c)["queues"]["preliminary"]}
+        self.assertEqual(list(st_prelim[norm_id(p_prelim)]["preliminary_reasons"]), ["核心二验"])
+        self.assertEqual(list(st_prelim[norm_id(p_obj)]["preliminary_reasons"]), ["客观二验"])
         plan = outline_md_path.read_text(encoding="utf-8")
-        self.assertIn("| R1 | 第1章 基础 | 基础轮 | 1.1、1.2、1.3 | 打基础 | 1/3（1 待复测 · 1 初步过） |", plan)
+        self.assertIn("| R1 | 第1章 基础 | 基础轮 | 1.1、1.2、1.3 | 打基础 | 已过 1/3（1 待复测 · 1 初步过） |", plan)
 
         # clue resolve removes the clue from 备考纲要.md.
         self.clue_resolve([{"id": cid, "resolution": "已确认范围"}], course=c)
@@ -2874,7 +2892,7 @@ class CliTests(PrepTestCase):
         # --- point update / split (linked clue triggers 备考纲要.md) / delete auto-sync ---
         self.update_points([{"id": p_prelim, "name": "初步考点改名"}], course=c)
         md = points_md_path.read_text(encoding="utf-8")
-        self.assertIn("| 1.2 | 初步考点改名 | 初步过（核心二验） | 3 |", md)
+        self.assertIn("| 1.2 | 初步考点改名 | 初步过（重点需再过一轮） | 3 |", md)
         self.assertNotIn("**1.2 初步考点**", md)
         self.assertTrue(outline_md_path.is_file(), "point update with roadmap must restore 备考纲要.md")
 
@@ -3029,7 +3047,7 @@ class CliTests(PrepTestCase):
         self.assertIn(pure_name, dump)
 
         # export mistakes --html follows Scheme A: no shared inline for text answers,
-        # inline only for whitespace-only answer_text, missing attachment degrades to 附件缺失.
+        # inline only for whitespace-only answer_text, missing attachment degrades to the 无法显示 erratum.
         c2 = self.new_course("r18_mistakes")
         [pid2] = self.add_points([point_spec("R18 错题图考点", weight=2)], course=c2)
         miss_src = write_bytes(self.tmp / "r18_src" / "missing_answer.png", unique_png_bytes(1803))
@@ -3063,16 +3081,21 @@ class CliTests(PrepTestCase):
         mdecoded = decoded_images(mdom)
         self.assertNotIn(shared_bytes, mdecoded)
         self.assertEqual(mdecoded.count(pure_bytes), 1)
-        self.assertIn("附件缺失", mdom.visible_text(), "missing attachment must degrade to 附件缺失 without crashing")
-        self.assertIn(miss_name, mdom.visible_text())
+        self.assertIn("答卷 1 无法显示，请让 Agent 核对附件后重新生成页面。", mdom.visible_text(),
+                      "missing attachment must render the recovery erratum without crashing")
+        self.assertNotIn(miss_name, mdom.visible_text(),
+                         "missing attachment must not expose the hashed asset filename")
         m1 = find_part_section(mdom, "q1.1")
         m2 = find_part_section(mdom, "q1.2")
         m3 = find_part_section(mdom, "q1.3")
         self.assertEqual(decoded_images(m1), [], "text-answered part must not inline answer image")
         self.assertIn(pure_bytes, decoded_images(m2), "whitespace-only answer_text must inline its image")
         self.assertEqual(decoded_images(m3), [], "missing attachment must not inline any image")
-        self.assertIn("附件缺失", m3.visible_text())
-        self.assertNotIn("附件缺失", m1.visible_text())
+        self.assertIn("无法显示", m3.visible_text())
+        self.assertIn("答卷 1 无法显示，请让 Agent 核对附件后重新生成页面。", m3.visible_text())
+        self.assertNotIn(miss_name, m3.visible_text())
+        self.assertNotIn(miss_name, mraw, "mistakes.html must not leak hashed missing asset filename")
+        self.assertNotIn("无法显示", m1.visible_text())
 
     # ------------------------------------------------------------------
     # R21
@@ -3313,7 +3336,7 @@ class CliTests(PrepTestCase):
             {"chapter": "第3章 冲刺", "title": "删除轮", "point_ids": [cc], "focus": "删除清空"},
         ])
         outline = outline_path.read_text(encoding="utf-8")
-        self.assertIn("| R1 | 第1章 基础 | 分裂轮 | R23 子甲、R23 子乙、1.2 | 拆分 | 0/3 未测 |", outline)
+        self.assertIn("| R1 | 第1章 基础 | 分裂轮 | R23 子甲、R23 子乙、1.2 | 拆分 | 已过 0/3（全部未测） |", outline)
         self.assertNotIn("1.1", outline)
 
         # point update deactivate cleans roadmap; partial removal gives no empty-round warning.
@@ -3327,7 +3350,7 @@ class CliTests(PrepTestCase):
             {"chapter": "第3章 冲刺", "title": "删除轮", "point_ids": [cc], "focus": "删除清空"},
         ])
         outline = outline_path.read_text(encoding="utf-8")
-        self.assertIn("| R1 | 第1章 基础 | 分裂轮 | R23 子甲、R23 子乙 | 拆分 | 0/2 未测 |", outline)
+        self.assertIn("| R1 | 第1章 基础 | 分裂轮 | R23 子甲、R23 子乙 | 拆分 | 已过 0/2（全部未测） |", outline)
 
         # point update moving out of 考内 removes point; rounds emptied are auto-deleted with warnings.
         upd_cc = self.update_points([{"id": cc, "scope": "了解"}], course=c)
@@ -3342,7 +3365,7 @@ class CliTests(PrepTestCase):
             {"chapter": "第1章 基础", "title": "分裂轮", "point_ids": [a1, a2], "focus": "拆分"},
         ])
         outline = outline_path.read_text(encoding="utf-8")
-        self.assertIn("| R1 | 第1章 基础 | 分裂轮 | R23 子甲、R23 子乙 | 拆分 | 0/2 未测 |", outline)
+        self.assertIn("| R1 | 第1章 基础 | 分裂轮 | R23 子甲、R23 子乙 | 拆分 | 已过 0/2（全部未测） |", outline)
         self.assertNotIn("移出轮", outline)
         self.assertNotIn("删除轮", outline)
 
@@ -3395,9 +3418,9 @@ class CliTests(PrepTestCase):
         res_prog = self.course_set({"roadmap": progress_rm}, course=c)
         self.assertNotIn("warnings", res_prog, f"all active 考内 points must be covered: {res_prog!r}")
         outline = outline_path.read_text(encoding="utf-8")
-        self.assertIn("| R1 | 第5章 进度 | 全过轮 | R23 全过点 | 全过路径 | 0/1 未测 |", outline)
-        self.assertIn("| R2 | 第5章 进度 | 复测轮 | R23 复测点、R23 同行过点 | 复测路径 | 0/2 未测 |", outline)
-        self.assertIn("| R3 | 第5章 进度 | 未测轮 | R23 未测点、R23 子甲、R23 子乙 | 未测路径 | 0/3 未测 |", outline)
+        self.assertIn("| R1 | 第5章 进度 | 全过轮 | R23 全过点 | 全过路径 | 已过 0/1（全部未测） |", outline)
+        self.assertIn("| R2 | 第5章 进度 | 复测轮 | R23 复测点、R23 同行过点 | 复测路径 | 已过 0/2（全部未测） |", outline)
+        self.assertIn("| R3 | 第5章 进度 | 未测轮 | R23 未测点、R23 子甲、R23 子乙 | 未测路径 | 已过 0/3（全部未测） |", outline)
 
         payload = simple_paper("R23 进度轮", [
             part("q1.1", [pt_ref(g_pass, main=True)], prompt="全过", answer="A1", rubric="R1"),
@@ -3433,8 +3456,8 @@ class CliTests(PrepTestCase):
         self.assertEqual(self.snapshot(c), snap_after_grade, "prep sync recovery must not mutate DB")
         outline = outline_path.read_text(encoding="utf-8")
         self.assertIn("| R1 | 第5章 进度 | 全过轮 | R23 全过点 | 全过路径 | ✅ 1/1 已过 |", outline)
-        self.assertIn("| R2 | 第5章 进度 | 复测轮 | R23 复测点、R23 同行过点 | 复测路径 | 1/2（1 待复测） |", outline)
-        self.assertIn("| R3 | 第5章 进度 | 未测轮 | R23 未测点、R23 子甲、R23 子乙 | 未测路径 | 0/3 未测 |", outline)
+        self.assertIn("| R2 | 第5章 进度 | 复测轮 | R23 复测点、R23 同行过点 | 复测路径 | 已过 1/2（1 待复测） |", outline)
+        self.assertIn("| R3 | 第5章 进度 | 未测轮 | R23 未测点、R23 子甲、R23 子乙 | 未测路径 | 已过 0/3（全部未测） |", outline)
         self.assertNotIn("练习偏好", outline)
         self.assertNotIn("R23 偏好一句", outline)
 
@@ -3474,8 +3497,8 @@ class CliTests(PrepTestCase):
         # --- export outline (stdout + --out) succeeds; export plan is rejected ---
         out_stdout = self.export_text("outline", course=c)
         self.assertIn("| R1 | 第5章 进度 | 全过轮 | R23 全过点 | 全过路径 | ✅ 1/1 已过 |", out_stdout)
-        self.assertIn("| R2 | 第5章 进度 | 复测轮 | R23 复测点、R23 同行过点 | 复测路径 | 1/2（1 待复测） |", out_stdout)
-        self.assertIn("| R3 | 第5章 进度 | 未测轮 | R23 未测点、R23 子甲、R23 子乙 | 未测路径 | 0/3 未测 |", out_stdout)
+        self.assertIn("| R2 | 第5章 进度 | 复测轮 | R23 复测点、R23 同行过点 | 复测路径 | 已过 1/2（1 待复测） |", out_stdout)
+        self.assertIn("| R3 | 第5章 进度 | 未测轮 | R23 未测点、R23 子甲、R23 子乙 | 未测路径 | 已过 0/3（全部未测） |", out_stdout)
         self.assertNotIn("练习偏好", out_stdout)
         out_path = self.tmp / "r23_exports" / "outline.md"
         out_r = self.ok("export", "outline", "--out", str(out_path), course=c, cwd=c)
@@ -3797,7 +3820,7 @@ class CliTests(PrepTestCase):
         self.assertIn("## 轮次预安排", outline)
         self.assertIn("| 序 | 章节 | 轮次主题 | 目标考点 | 题型侧重 | 当前进度 |", outline)
         self.assertIn("| --- | --- | --- | --- | --- | --- |", outline)
-        self.assertIn(r"| R1 | R24 章a\\\|b\|节 换 行 | R24 标题a\\\|b\|甲 乙 丙 | 1.1 | R24 侧重\|A B C | 0/1 未测 |", outline)
+        self.assertIn(r"| R1 | R24 章a\\\|b\|节 换 行 | R24 标题a\\\|b\|甲 乙 丙 | 1.1 | R24 侧重\|A B C | 已过 0/1（全部未测） |", outline)
         self.assertIn("## 待补疑点", outline)
         self.assertIn("| 章节 | 疑点 | 来源 |", outline)
         self.assertIn("| --- | --- | --- |", outline)
@@ -3832,7 +3855,7 @@ class CliTests(PrepTestCase):
         self.assertEqual(clue_rows[0], ["章节", "疑点", "来源"])
         self.assertEqual([md_unescape(c) for c in roadmap_rows[2]],
                          ["R1", "R24 章a\\|b|节 换 行", "R24 标题a\\|b|甲 乙 丙", "1.1",
-                          "R24 侧重|A B C", "0/1 未测"])
+                          "R24 侧重|A B C", "已过 0/1（全部未测）"])
         self.assertEqual([md_unescape(c) for c in clue_rows[2]],
                          ["R24 线索章a\\|b|X Y Z", "R24 线索a~~b|一 二 三", "来源|Sfoo\\|T U V"])
 
@@ -3987,3 +4010,511 @@ class CliTests(PrepTestCase):
         p2_row = self.point(p2, course=c2)
         self.assertEqual(p2_row["scope"], "了解")
         self.assertEqual(p2_row["status"], "有效")
+
+    # ------------------------------------------------------------------
+    # R30
+    # ------------------------------------------------------------------
+    def test_R30_python311_syntax_compat_and_fstring_guards(self):
+        """R30: every engine .py parses under Python 3.11 grammar; f-string replacement fields contain no backslash; zero raw U+2028/U+2029."""
+        scripts_dir = PREP_SCRIPT.parent
+        files = sorted(scripts_dir.rglob("*.py"))
+        self.assertTrue(files, "engine scripts directory must contain .py files")
+        self.assertIn(PREP_SCRIPT.resolve(), {p.resolve() for p in files})
+        self.assertTrue(any("_prep" in p.parts for p in files),
+                        "guard must cover the _prep package modules too")
+        checked_trees = 0
+        formatted_values = 0
+        for path in files:
+            rel = path.relative_to(PREP_SCRIPT.parent.parent.parent.parent).as_posix()
+            with self.subTest(file=rel):
+                try:
+                    src = path.read_bytes().decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    self.fail(f"{rel}: engine source must be UTF-8: {exc}")
+                self.assertNotIn(chr(0x2028), src, f"{rel}: raw U+2028 line separator found")
+                self.assertNotIn(chr(0x2029), src, f"{rel}: raw U+2029 paragraph separator found")
+                try:
+                    tree = ast.parse(src, filename=rel, feature_version=(3, 11))
+                except SyntaxError as exc:
+                    self.fail(f"{rel}: not valid Python 3.11 grammar (Python 3.12+ only syntax?): {exc}")
+                checked_trees += 1
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.FormattedValue):
+                        formatted_values += 1
+                        segment = ast.get_source_segment(src, node.value)
+                        self.assertIsNotNone(
+                            segment, f"{rel}:{node.lineno}: cannot locate f-string replacement field source")
+                        self.assertNotIn(
+                            "\\", segment,
+                            f"{rel}:{node.lineno}: f-string replacement field contains a backslash "
+                            f"(PEP 701, Python 3.12+ only): {segment!r}")
+        self.assertGreater(checked_trees, 0)
+        self.assertGreater(formatted_values, 0,
+                           "engine must contain f-strings so the FormattedValue guard is not vacuous")
+
+    # ------------------------------------------------------------------
+    # R31
+    # ------------------------------------------------------------------
+    def test_R31_guide_full_serial_walkthrough_and_point_split(self):
+        """R31: guide --json usage_note order drives a real full CLI walkthrough; regraded view has erratum + 主测/辅测 roles; trailing point split 2 works."""
+        c = self.tmp / "r31_guide"
+        c.mkdir()
+        guide = self.ok_json("guide", "--json", course=c)
+        self.assertIsInstance(guide, dict)
+        self.assertIn("usage_note", guide)
+        usage_note = guide["usage_note"]
+        self.assertIsInstance(usage_note, str)
+        self.assertTrue(usage_note.strip())
+        order_tokens = ["point_import", "course_set", "clue_add", "clue_resolve", "point_update",
+                        "round_draft", "round_update", "round publish", "round_grade",
+                        "round_grade_regrade", "point_split"]
+        positions = [usage_note.find(tok) for tok in order_tokens]
+        self.assertTrue(all(pos >= 0 for pos in positions),
+                        f"usage_note must document serial flow tokens {order_tokens}: {usage_note!r}")
+        self.assertEqual(positions, sorted(positions),
+                         f"usage_note must state the flow in serial order: {usage_note!r}")
+        examples = guide["examples"]
+        for key in order_tokens:
+            if key == "round publish":
+                continue
+            self.assertIn(key, examples, f"guide --json missing example {key!r}")
+
+        # round_draft: 3 independent parts, matching the 3-part preference in course_set,
+        # public titles must not leak q1.2's "匀变速" judgement, and required fields must list prompt.
+        draft_example = examples["round_draft"]
+        self.assertNotIn("匀变速", draft_example["title"])
+        self.assertNotIn("匀变速", examples["round_update"]["title"])
+        self.assertNotIn("匀变速", examples["course_set"]["roadmap"][0]["title"])
+        draft_required = " ".join(guide["fields"]["round draft"][1])
+        self.assertIn("questions[].parts[].prompt", draft_required)
+        draft_parts = [p for q in draft_example["questions"] for p in q["parts"]]
+        self.assertEqual(len(draft_parts), 3, f"round_draft must contain 3 independent parts: {draft_parts!r}")
+        self.assertEqual(len({p["key"] for p in draft_parts}), 3, "round_draft part keys must be distinct")
+        prefs = [str(x) for x in examples["course_set"]["preferences"]]
+        pref_counts = [int(m.group(1)) for pref in prefs
+                       for m in [re.search(r"(\d+)\s*个?小问", pref)] if m]
+        self.assertIn(len(draft_parts), pref_counts,
+                      f"round_draft part count must match preferences {prefs!r}")
+
+        # Verify minimal partial updates (course set without name, round update with questions only)
+        # and missing prompt rejection on round draft.
+        c_min = self.new_course("r31_min", course_name="保留课程名")
+        [mpid] = self.add_points([point_spec("最小更新点")], course=c_min)
+        cs_min = self.ok_json("course", "set", obj={"exam_notes": "无名称更新"}, course=c_min)
+        self.assertEqual(cs_min["course"]["name"], "保留课程名")
+        self.assertEqual(cs_min["course"]["exam_notes"], "无名称更新")
+        bad_draft = simple_paper("缺正文草稿", [
+            {"key": "q1.1", "points": [pt_ref(mpid, main=True)], "answer": "A", "rubric": "R"},
+        ])
+        bad_r = self.expect_fail("round", "draft", obj=bad_draft, course=c_min)
+        self.assertIn("prompt", bad_r.stderr)
+        good_draft = simple_paper("原草稿标题", [
+            part("q1.1", [pt_ref(mpid, main=True)], prompt="旧设问", answer="A", rubric="R"),
+        ])
+        mrid = norm_id(self.draft(good_draft, course=c_min)["round_id"])
+        upd_q = self.ok_json("round", "update", str(mrid),
+                             obj={"questions": simple_paper("忽略", [
+                                 part("q1.1", [pt_ref(mpid, main=True)], prompt="新设问", answer="A2", rubric="R2"),
+                             ])["questions"]}, course=c_min)
+        self.assertEqual(upd_q.get("state"), "草稿")
+        self.assertEqual(self.db_round(mrid, course=c_min)["title"], "原草稿标题")
+
+        # 1) init (name / exam_date taken from the guide course_set example).
+        course_set_example = examples["course_set"]
+        self.ok("init", "--name", course_set_example["name"],
+                "--exam-date", course_set_example["exam_date"], course=c)
+        # 2) point import
+        imported = norm_ids(self.ok_json("point", "import", obj=examples["point_import"], course=c)["imported"])
+        self.assertEqual(imported, [1, 2])
+        draft_pids = {norm_id(pt["point_id"]) for p in draft_parts for pt in p.get("points", [])}
+        self.assertTrue(draft_pids <= set(imported),
+                        f"draft references points {draft_pids} outside imported {imported}")
+        # 3) course set
+        cs = self.ok_json("course", "set", obj=course_set_example, course=c)
+        self.assertEqual(cs["course"]["preferences"], course_set_example["preferences"])
+        self.assertEqual(cs["course"]["name"], course_set_example["name"])
+        # 4) clue add → clue resolve
+        added = self.ok_json("clue", "add", obj=examples["clue_add"], course=c)["added"]
+        self.assertEqual(norm_ids(added), [1])
+        resolved = self.ok_json("clue", "resolve", obj=examples["clue_resolve"], course=c)["resolved"]
+        self.assertEqual(norm_ids(resolved), [1])
+        self.assertEqual(self.clue_list(course=c)["clues"], [])
+        # 5) point update
+        upd = self.ok_json("point", "update", obj=examples["point_update"], course=c)
+        self.assertEqual(upd.get("updated"), 1)
+        self.assertEqual(self.point(2, course=c)["weight"], 3)
+        # 6) round draft
+        d = self.draft(examples["round_draft"], use_file=False, course=c)
+        rid = norm_id(d["round_id"])
+        self.assertEqual(rid, 1)
+        self.assertEqual(d["parts"], [p["key"] for p in draft_parts])
+        # 7) round update
+        updated = self.ok_json("round", "update", str(rid), obj=examples["round_update"], course=c)
+        self.assertEqual(updated.get("state"), "草稿")
+        self.assertEqual(self.db_round(rid, course=c)["title"], examples["round_update"]["title"])
+        # 8) round publish 1
+        pub = self.publish(rid, course=c)
+        self.assertEqual(pub.get("publish_seq"), 1)
+        self.assertEqual(pub.get("root_page"), "练习.html")
+        # 9) round grade 1 (first)
+        g1 = self.ok_json("round", "grade", str(rid), obj=examples["round_grade"], course=c)
+        self.assertEqual(g1.get("state"), "已批改")
+        self.assertEqual(g1.get("graded_parts"), 3)
+        first_rows = db_rows_by_key(self.db_grades(rid, course=c))
+        self.assertEqual(first_rows[("q1.3", 2)]["result"], "粗心")
+        view_path = self.view_page(rid, c)
+        self.assertTrue(view_path.is_file())
+        self.assertNotIn("勘误：", view_path.read_text(encoding="utf-8"))
+        # 10) round grade 1 (regrade q1.3)
+        g2 = self.ok_json("round", "grade", str(rid), obj=examples["round_grade_regrade"], course=c)
+        self.assertEqual(g2.get("state"), "已批改")
+        self.assertEqual(g2.get("graded_parts"), 1)
+        regrade_rows = db_rows_by_key(self.db_grades(rid, course=c))
+        self.assertEqual(regrade_rows[("q1.3", 2)]["result"], "全对")
+        self.assertEqual(parse_json_col(regrade_rows[("q1.3", 2)]["causes_json"]), [])
+        view_raw = view_path.read_text(encoding="utf-8")
+        self.assertIn("勘误：", view_raw)
+        self.assertIn("复核补充评分说明后确认", view_raw)
+        self.assertIn('<span class="v-role">主测</span>', view_raw)
+        self.assertIn('<span class="v-role is-aux">辅测</span>', view_raw)
+        view_dom = parse_html(view_raw)
+        s12_roles = find_part_section(view_dom, "q1.2").find_all(cls="v-role")
+        self.assertEqual([r.text().strip() for r in s12_roles], ["主测", "辅测"])
+        self.assertEqual([r.has_class("is-aux") for r in s12_roles], [False, True])
+        s13_roles = find_part_section(view_dom, "q1.3").find_all(cls="v-role")
+        self.assertEqual([r.text().strip() for r in s13_roles], ["辅测"])
+        self.assertTrue(s13_roles[0].has_class("is-aux"))
+        # 11) point split 2
+        split = self.ok_json("point", "split", "2", obj=examples["point_split"], course=c)
+        self.assertEqual(norm_id(split["parent_id"]), 2)
+        children = norm_ids(split["children"])
+        self.assertEqual(children, [3, 4])
+        pts = self.points(course=c)
+        self.assertEqual(pts[2]["status"], "已拆分")
+        for child in children:
+            self.assertEqual(pts[child]["status"], "有效")
+            self.assertEqual(pts[child]["chapter"], "第1章 力学基础")
+            self.assertEqual(pts[child]["weight"], 3, "split children inherit updated parent weight")
+        self.assertEqual(self.course_show(course=c)["course"]["roadmap"][0]["point_ids"], [1, 3, 4],
+                         "point split must expand the roadmap entry in place")
+        outline = (c / "备考纲要.md").read_text(encoding="utf-8")
+        self.assertNotIn("1.2", outline, "split parent must no longer be targetable in 备考纲要.md")
+        for child_name in (examples["point_split"][0]["name"], examples["point_split"][1]["name"]):
+            self.assertIn(child_name, outline)
+
+    # ------------------------------------------------------------------
+    # R32
+    # ------------------------------------------------------------------
+    def test_R32_blank_multipoint_part_strict_validation(self):
+        """R32: blank multi-point parts (aux 有错+[] / main 全对+[] or 粗心) are rejected with no pass record; legal blank, pure-image and text mixes pass."""
+        def fresh(tag):
+            course = self.tmp / f"r32_{tag}"
+            course.mkdir()
+            self.init_course(course=course)
+            p_aux, p_main = self.add_points([
+                point_spec("R32 辅测点", chapter="第1章", weight=2),
+                point_spec("R32 主测点", chapter="第1章", weight=2),
+            ], course=course)
+            rid, _, _ = self.draft_and_publish(simple_paper("R32 白卷轮", [
+                part("q1.1", [pt_ref(p_aux, main=False), pt_ref(p_main, main=True)],
+                     prompt="R32 多考点白卷小问", answer="R32 标答", rubric="R32 采分"),
+            ]), course=course)
+            return course, p_aux, p_main, rid
+
+        def assert_rejected(course, p_main, rid, parts, label):
+            root_before = self.root_page(course).read_bytes()
+            r = self.grade_fail(rid, parts, course=course)
+            self.assertIn("缺少作答", r.stderr, fmt_cli(r))
+            self.assertIn("q1.1", r.stderr, fmt_cli(r))
+            self.assertEqual(self.db_grades(rid, course=course), [],
+                             f"{label}: rejected grade must not persist any row")
+            self.assertEqual(self.db_round(rid, course=course)["state"], "待批改",
+                             f"{label}: rejected grade must leave the round 待批改")
+            p_main_row = self.point(p_main, course=course)
+            self.assertEqual(p_main_row["state"], "未测", f"{label}: main point must not pass")
+            self.assertEqual(p_main_row["win_count"], 0, f"{label}: main point must have no pass record")
+            self.assertFalse(self.view_page(rid, course).exists(),
+                             f"{label}: rejected grade must not write views/r{rid}.html")
+            self.assertEqual(self.root_page(course).read_bytes(), root_before,
+                             f"{label}: rejected grade must not rewrite 练习.html")
+
+        # (a) empty answer_text + p1 aux 有错(causes=[]) with p2 main 全对 -> rejected, p2 never passes.
+        c1, aux1, main1, rid1 = fresh("a")
+        assert_rejected(c1, main1, rid1, [gpart(
+            "q1.1", [res(aux1, "有错"), res(main1, "全对")],
+            answer_text="", answer_refs=[], analysis_md="R32 白卷解析")], "blank+全对")
+
+        # (a2) whitespace-only answer_text behaves the same as empty.
+        c2, aux2, main2, rid2 = fresh("a_ws")
+        assert_rejected(c2, main2, rid2, [gpart(
+            "q1.1", [res(aux2, "有错"), res(main2, "全对")],
+            answer_text=" \n\t ", answer_refs=[], analysis_md="R32 空白解析")], "whitespace+全对")
+
+        # (b) empty answer + aux 粗心["计算"] with main 未做 -> rejected.
+        c3, aux3, main3, rid3 = fresh("b")
+        assert_rejected(c3, main3, rid3, [gpart(
+            "q1.1", [res(aux3, "粗心", ["计算"]), res(main3, "未做")],
+            answer_text="", answer_refs=[], analysis_md="R32 粗心解析")], "blank+粗心")
+
+        # (c) all-blank legal verdicts: aux 有错(causes=[]) + main 废题 -> allowed.
+        c4, aux4, main4, rid4 = fresh("c")
+        g4 = self.grade(rid4, [gpart(
+            "q1.1", [res(aux4, "有错"), res(main4, "废题")],
+            answer_text="", answer_refs=[], analysis_md="R32 全白卷解析")], course=c4)
+        self.assertEqual(g4.get("state"), "已批改")
+        rows4 = db_rows_by_key(self.db_grades(rid4, course=c4))
+        self.assertEqual(rows4[("q1.1", aux4)]["result"], "有错")
+        self.assertEqual(parse_json_col(rows4[("q1.1", aux4)]["causes_json"]), [])
+        self.assertEqual(rows4[("q1.1", main4)]["result"], "废题")
+
+        # (d) pure-image answer (answer_text="" + valid answer_refs) with 全对 -> allowed.
+        c5, aux5, main5, rid5 = fresh("d")
+        img5 = write_bytes(self.tmp / "r32_src" / "pure_answer.png", unique_png_bytes(3202))
+        g5 = self.grade(rid5, [gpart(
+            "q1.1", [res(aux5, "全对"), res(main5, "全对")],
+            answer_text="", answer_refs=[img5.as_posix()], analysis_md="R32 纯图解析")], course=c5)
+        self.assertEqual(g5.get("state"), "已批改")
+        rows5 = db_rows_by_key(self.db_grades(rid5, course=c5))
+        refs5 = parse_json_col(rows5[("q1.1", main5)]["answer_refs_json"])
+        self.assertEqual(len(refs5), 1)
+        self.assertTrue(refs5[0].endswith(".png"))
+        self.assertEqual(self.point(main5, course=c5)["state"], "已过")
+
+        # (e) realistic non-empty text answer where main part is solved and aux rationale was left unsolved.
+        c6, aux6, main6, rid6 = fresh("e")
+        g6 = self.grade(rid6, [gpart(
+            "q1.1", [res(aux6, "有错"), res(main6, "全对")],
+            answer_text="主问按定义列式并得出正确值，附带理由尝试后仍未写出。",
+            answer_refs=[],
+            analysis_md="主问列式与结果可核对，附带目标尝试后未写出理由，无法细分错因。")], course=c6)
+        self.assertEqual(g6.get("state"), "已批改")
+        rows6 = db_rows_by_key(self.db_grades(rid6, course=c6))
+        self.assertEqual(rows6[("q1.1", aux6)]["result"], "有错")
+        self.assertEqual(rows6[("q1.1", main6)]["result"], "全对")
+        self.assertEqual(self.point(main6, course=c6)["state"], "已过")
+
+    # ------------------------------------------------------------------
+    # R33
+    # ------------------------------------------------------------------
+    def test_R33_init_render_failure_recovery_hint(self):
+        """R33: init_course render failure raises PageError with recovery hints while prep.db stays committed; round show --html recovers once template is restored."""
+        store, _rounds_mod = load_engine()
+        import importlib
+        render_mod = importlib.import_module("_prep.render")
+        catalog_mod = importlib.import_module("_prep.catalog")
+        for label, attr in (("template", "TEMPLATE_PATH"), ("katex", "KATEX_PATH")):
+            with self.subTest(missing=label):
+                course = self.tmp / f"r33_{label}"
+                course.mkdir()
+                missing = self.tmp / f"r33_missing_{label}"
+                args = types.SimpleNamespace(dir=str(course), name=f"R33 课程{label}",
+                                             exam_date="2026-12-30")
+                with mock.patch.object(render_mod, attr, missing):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        with self.assertRaises(store.PageError) as cm:
+                            catalog_mod.init_course(args)
+                self.assertEqual(buf.getvalue(), "", "failed init must not print success JSON")
+                self.assertIsInstance(cm.exception, ValueError)
+                msg = str(cm.exception)
+                for needle in ("课程库已创建", "prep round show --html", "不要重复运行 init"):
+                    self.assertIn(needle, msg,
+                                  f"init PageError missing recovery hint {needle!r}: {msg!r}")
+                self.assertTrue(db_path(course).is_file(),
+                                "prep.db must already be committed when render fails after commit")
+                self.assertFalse(self.root_page(course).exists(),
+                                 "failed render must not leave a stale 练习.html")
+                st = self.run_cli("status", "--json", course=course)
+                self.assertEqual(st.returncode, 0, fmt_cli(st))
+                st_data = st.json()
+                self.assertIs(st_data.get("initialized"), True)
+                self.assertEqual(st_data["course"]["name"], f"R33 课程{label}")
+                self.assertEqual(st_data["course"]["exam_date"], "2026-12-30")
+                self.assertEqual(self.ok_json("point", "list", "--json", course=course)["points"], [])
+                # Template restored: documented recovery command rebuilds 练习.html.
+                rec = self.ok_json("round", "show", "--html", course=course)
+                self.assertEqual(rec.get("root_page"), "练习.html")
+                self.assertTrue(self.root_page(course).is_file(),
+                                "prep round show --html must rebuild 练习.html after init failure")
+                self.assertIn("还没有可查看的练习", self.root_page(course).read_text(encoding="utf-8"))
+
+    # ------------------------------------------------------------------
+    # R34
+    # ------------------------------------------------------------------
+    def test_R34_round_grade_outline_sync_without_roadmap_and_prep_sync_root(self):
+        """R34: grade rebuilds deleted 备考纲要.md with exam_notes only; regrade while r2 is 待批改 reports root_updated=false; prep sync refreshes 练习.html overview."""
+        c = self.new_course("r34", course_name="R34 无路标课程", exam_date="2026-12-20")
+        [pid] = self.add_points([point_spec("R34 考点", weight=2)], course=c)
+        self.course_set({"exam_notes": "R34_NOTES 闭卷笔试，仅写考情不写轮次纲要"}, course=c)
+        outline = c / "备考纲要.md"
+        self.assertTrue(outline.is_file(), "course set exam_notes must create 备考纲要.md")
+        initial_outline = outline.read_text(encoding="utf-8")
+        self.assertIn("R34_NOTES", initial_outline)
+        self.assertNotIn("轮次预安排", initial_outline)
+        outline.unlink()
+        self.assertFalse(outline.exists())
+
+        payload1 = simple_paper("R34 第1轮", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="R34 第一轮设问",
+                 answer="R34 标答", rubric="R34 采分"),
+        ])
+        rid1, _, _ = self.draft_and_publish(payload1, course=c)
+        self.assertEqual(norm_id(rid1), 1)
+        self.grade(rid1, [gpart("q1.1", [res(pid, "有错", ["原理"])],
+                                answer_text="R34 初作答", analysis_md="R34 初解析")], course=c)
+        self.assertTrue(outline.is_file(), "round grade must rebuild 备考纲要.md even without roadmap")
+        outline_text = outline.read_text(encoding="utf-8")
+        self.assertIn("# R34 无路标课程 · 备考纲要", outline_text)
+        self.assertIn("## 考情与口径", outline_text)
+        self.assertIn("R34_NOTES 闭卷笔试，仅写考情不写轮次纲要", outline_text)
+        self.assertNotIn("轮次预安排", outline_text)
+        self.assertEqual(outline_text, self.export_text("outline", course=c),
+                         "grade-rebuilt 备考纲要.md must match the export/sync rendering from DB")
+        outline_hash = sha256_file(outline)
+
+        root = self.root_page(c)
+        stale_text = root.read_text(encoding="utf-8")
+        stale_dom = parse_html(stale_text)
+        self.assertEqual(find_by_id(stale_dom, "overview-btn").find(cls="ov-ratio").text().strip(), "0/1")
+        self.assertEqual(find_by_id(stale_dom, "overview-panel").find(cls="ov-pct").text().strip(), "0%")
+
+        payload2 = simple_paper("R34 第2轮", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="R34 第二轮设问",
+                 answer="R34_2_ANS_SENTINEL", rubric="R34_2_RUB_SENTINEL"),
+        ], stem="R34_2_STEM_SENTINEL")
+        rid2, _, _ = self.draft_and_publish(payload2, course=c)
+        self.assertEqual(norm_id(rid2), 2)
+        root_before_regrade = root.read_text(encoding="utf-8")
+        self.assertIn("R34_2_STEM_SENTINEL", root_before_regrade)
+        self.assertNotIn("R34_2_ANS_SENTINEL", root_before_regrade)
+
+        reg = self.grade(rid1, [gpart("q1.1", [res(pid, "全对")],
+                                      answer_text="R34 初作答", analysis_md="R34 改判解析")], course=c)
+        self.assertIs(reg.get("root_updated"), False,
+                      "regrading r1 while r2 is 待批改 must report root_updated=false")
+        self.assertEqual(root.read_text(encoding="utf-8"), root_before_regrade,
+                         "练习.html must stay untouched while r2 is 待批改")
+        view1_text = self.view_page(rid1, c).read_text(encoding="utf-8")
+        self.assertIn("R34 改判解析", view1_text)
+        view1_dom = parse_html(view1_text)
+        self.assertEqual(find_by_id(view1_dom, "overview-btn").find(cls="ov-ratio").text().strip(), "1/1",
+                         "views/r1.html overview must reflect the regraded pass immediately")
+        # root still shows the stale 0/1 overview snapshot from before the regrade
+        self.assertEqual(find_by_id(parse_html(root_before_regrade), "overview-btn")
+                         .find(cls="ov-ratio").text().strip(), "0/1")
+
+        synced = self.ok_json("sync", course=c)
+        self.assertEqual(synced.get("root_page"), "练习.html")
+        self.assertTrue(synced.get("outline_md"))
+        self.assertEqual(sha256_file(outline), outline_hash,
+                         "prep sync must keep 备考纲要.md byte-identical")
+        new_root_text = root.read_text(encoding="utf-8")
+        self.assertNotEqual(new_root_text, root_before_regrade,
+                            "prep sync must refresh 练习.html while r2 remains 待批改")
+        new_dom = parse_html(new_root_text)
+        self.assertEqual(find_by_id(new_dom, "overview-btn").find(cls="ov-ratio").text().strip(), "1/1",
+                         "prep sync must refresh root overview progress to 1/1")
+        self.assertEqual(find_by_id(new_dom, "overview-panel").find(cls="ov-pct").text().strip(), "100%")
+        self.assertIn("已过 1 / 考内 1", find_by_id(new_dom, "overview-panel").visible_text())
+        self.assertIn("R34_2_STEM_SENTINEL", new_root_text)
+        self.assertNotIn("R34_2_ANS_SENTINEL", new_root_text)
+
+        # Also verify non-current round regrade when views/r1.html write fails carries BOTH show --html AND prep sync.
+        v1 = self.view_page(rid1, c)
+        v1.unlink()
+        v1.mkdir()
+        try:
+            err_res = self.expect_fail(
+                "round", "grade", str(rid1),
+                obj={"parts": [gpart("q1.1", [res(pid, "有错", ["原理"])],
+                                     answer_text="R34 二次改判作答", analysis_md="R34 二次改判解析")]},
+                course=c)
+            self.assertIn("prep round show 1 --html", err_res.stderr)
+            self.assertIn("prep sync", err_res.stderr)
+            self.assertIn("不要重复批改", err_res.stderr)
+        finally:
+            v1.rmdir()
+        self.ok("round", "show", str(rid1), "--html", course=c)
+        self.ok_json("sync", course=c)
+        self.assertEqual(
+            find_by_id(parse_html(root.read_text(encoding="utf-8")), "overview-btn")
+            .find(cls="ov-ratio").text().strip(),
+            "0/1",
+        )
+
+    # ------------------------------------------------------------------
+    # R35
+    # ------------------------------------------------------------------
+    def test_R35_report_export_copy_and_empty_state_guards(self):
+        """R35: feedback/mistakes text exports carry question-image hints, no 发布序 #, 第 N 问 titles without part.key leak; empty mistakes MD and empty 考点.md copy."""
+        c = self.new_course("r35", course_name="R35 报表课程", exam_date="2026-12-20")
+        [pid] = self.add_points([point_spec("R35 报表考点", weight=2)], course=c)
+        qimg = write_bytes(self.tmp / "r35_src" / "question_figure.png", unique_png_bytes(3501))
+        secret_key = "internal.part_SECRET_9f3a"
+        payload = simple_paper("R35 报表轮", [
+            part("q1.part_first", [pt_ref(pid, main=True)], prompt="R35 第一问设问",
+                 answer="R35_ANS_1", rubric="R35_RUB_1"),
+            part(secret_key, [pt_ref(pid, main=True)], prompt="R35 第二问设问",
+                 answer="R35_ANS_2", rubric="R35_RUB_2"),
+        ], images=[qimg.as_posix()])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        self.grade(rid, [
+            gpart("q1.part_first", [res(pid, "全对")], answer_text="R35 作答一", analysis_md="R35 解析一"),
+            gpart(secret_key, [res(pid, "有错", ["方法"])], answer_text="R35 作答二", analysis_md="R35 解析二"),
+        ], course=c)
+
+        fb = self.export_text("feedback", "--round", str(rid), course=c)
+        mk = self.export_text("mistakes", course=c)
+        for label, text in (("feedback", fb), ("mistakes", mk)):
+            self.assertIn("题图", text, f"{label} must mention the question image count")
+            self.assertIn("文本导出不含图片", text, f"{label} must carry the text-only image hint")
+            self.assertNotIn("data:image/", text, f"{label} must not inline images")
+        self.assertNotIn("发布序 #", fb)
+        self.assertNotIn("发布序", fb)
+        self.assertNotIn("q1.part_first", mk, "mistakes export must not leak internal part.key")
+        self.assertNotIn(secret_key, mk, "mistakes export must not leak internal part.key")
+        title_lines = [ln for ln in mk.splitlines() if ln.startswith("## ")]
+        self.assertTrue(title_lines, f"mistakes export has no part heading: {mk[:500]!r}")
+        self.assertRegex(title_lines[0], r"^## 第 1 轮 · 第 1 题：.* · 第 2 问$")
+        self.assertIn("· 第 2 问", title_lines[0])
+
+        # empty mistakes text export (all-correct round: filter matches nothing).
+        c_clean = self.new_course("r35_clean", course_name="R35 清洁课程", exam_date="2026-12-20")
+        [pid_clean] = self.add_points([point_spec("R35 全对考点", weight=2)], course=c_clean)
+        rid_clean, _, _ = self.draft_and_publish(simple_paper("R35 全对轮", [
+            part("q1.1", [pt_ref(pid_clean, main=True)], prompt="R35 全对设问", answer="A", rubric="R"),
+        ]), course=c_clean)
+        self.grade(rid_clean, [gpart("q1.1", [res(pid_clean, "全对")],
+                                     answer_text="全对作答", analysis_md="全对解析")], course=c_clean)
+        mk_empty = self.export_text("mistakes", course=c_clean)
+        self.assertIn("本次筛选没有找到错题", mk_empty)
+        mk_empty_all = self.export_text("mistakes", "--all", course=c_clean)
+        self.assertIn("本次筛选没有找到错题", mk_empty_all)
+
+        # Regrading a mistaken part to 全对 must remove it from BOTH default and --all mistakes exports,
+        # even when the underlying point is still not passed (weight=3 -> 初步过).
+        c_rg = self.new_course("r35_regrade_mistake", course_name="R35 改判错题课程")
+        [pid_w3] = self.add_points([point_spec("R35 权重3考点", weight=3)], course=c_rg)
+        rid_rg, _, _ = self.draft_and_publish(simple_paper("R35 改判轮", [
+            part("q1.1", [pt_ref(pid_w3, main=True)], prompt="R35 改判设问", answer="A", rubric="R"),
+        ]), course=c_rg)
+        self.grade(rid_rg, [gpart("q1.1", [res(pid_w3, "粗心", ["计算"])],
+                                  answer_text="初答", analysis_md="初判粗心")], course=c_rg)
+        self.assertNotIn("本次筛选没有找到错题", self.export_text("mistakes", course=c_rg))
+        self.grade(rid_rg, [gpart("q1.1", [res(pid_w3, "全对")],
+                                  answer_text="初答", analysis_md="改判全对")], course=c_rg)
+        self.assertEqual(self.point(pid_w3, course=c_rg)["state"], "初步过")
+        self.assertIn("本次筛选没有找到错题", self.export_text("mistakes", course=c_rg))
+        self.assertIn("本次筛选没有找到错题", self.export_text("mistakes", "--all", course=c_rg))
+
+        # empty point library 考点.md copy must not advertise CLI commands.
+        c_pts = self.new_course("r35_points_empty", course_name="R35 空考点课程")
+        [tmp_pid] = self.add_points([point_spec("R35 临时考点")], course=c_pts)
+        points_md = c_pts / "考点.md"
+        self.assertTrue(points_md.is_file())
+        self.ok_json("point", "delete", str(tmp_pid), course=c_pts)
+        empty_points_md = points_md.read_text(encoding="utf-8")
+        self.assertIn("当前还没有考点", empty_points_md)
+        self.assertNotIn("prep point import", empty_points_md)
+        self.assertNotIn("prep ", empty_points_md)
+

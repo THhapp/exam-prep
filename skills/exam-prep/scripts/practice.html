@@ -143,6 +143,9 @@ dialog::backdrop{background:rgba(15,23,42,.66);backdrop-filter:blur(2px)}
 .v-dep{border-color:var(--prelim-bd)}.v-dep .badge{background:var(--prelim-bg);color:var(--prelim);border-color:var(--prelim-bd)}
 .v-skip{border-color:var(--skip-bd)}.v-skip .badge{background:var(--skip-bg);color:var(--skip);border-color:var(--skip-bd)}
 .v-void{border-color:var(--void-bd)}.v-void .badge{background:var(--void-bg);color:var(--void);border-color:var(--void-bd)}
+.v-role{display:inline-block;padding:.02rem .42rem;border-radius:999px;font-size:.7rem;font-weight:700;line-height:1.5;letter-spacing:.02em;background:var(--surface-3);color:var(--ink-3);border:1px solid var(--line);white-space:nowrap}
+.v-role.is-aux{background:transparent;color:var(--ink-4);font-weight:600;border-style:dashed}
+.muted-empty{margin:0;color:var(--ink-4);font-size:.88rem;line-height:1.7}
 
 .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);background:var(--surface)}
 .pair-col{padding:.9rem 1.05rem;min-width:0}
@@ -223,9 +226,9 @@ section.part.filtered,article.skip{display:none}
 <body>
 <header><div class="bar"><div class="bar-title"><strong>@@heading@@</strong><small>@@time@@</small></div><div class="bar-actions">@@mode@@@@controls@@@@ov_btn@@</div></div></header>
 <aside id="overview-panel" class="overview-panel" hidden>@@overview@@</aside>
-<main><nav><details open><summary>本卷题目</summary>@@nav@@</details></nav>
+<main><nav><details open><summary>题目导航</summary>@@nav@@</details></nav>
 <div id="sheet">@@toolbar@@<button hidden id="empty" type="button">无匹配小问 · 显示全部</button>@@content@@</div></main>
-<dialog><button type="button">关闭</button><img alt="原尺寸题图"></dialog>
+<dialog><button type="button">关闭</button><img alt="原尺寸图片"></dialog>
 @@math@@
 <script>
 const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
@@ -323,7 +326,9 @@ addEventListener('scroll',locate);locate();
 for(const b of all('.figure'))b.addEventListener('click',()=>{
  const img=b.querySelector('img');
  if(!img)return;
- zoom.querySelector('img').src=img.src;
+ const zoomImg=zoom.querySelector('img');
+ zoomImg.src=img.src;
+ zoomImg.alt=img.alt||'原尺寸图片';
  zoom.showModal();
 });
 zoom.querySelector('button').addEventListener('click',()=>zoom.close());

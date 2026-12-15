@@ -82,10 +82,14 @@ def _shift_headings(md, delta=2):
     return "\n".join(out)
 
 
+PRELIM_REASON_LABELS = {"核心二验": "重点需再过一轮", "客观二验": "客观题需再验"}
+
+
 def _point_state_label(d):
     if d["state"] == "已过":
         return "✅ 已过"
-    notes = list(d["active_causes"]) + list(d["preliminary_reasons"])
+    prelim = [PRELIM_REASON_LABELS.get(r, r) for r in d["preliminary_reasons"]]
+    notes = list(d["active_causes"]) + prelim
     return f"{d['state']}（{'、'.join(notes)}）" if notes else d["state"]
 
 
@@ -97,7 +101,7 @@ def render_points_md(conn):
     valid = [(pd, d) for pd, d in derived.values() if pd["status"] == "有效"]
     if not valid:
         if not derived:
-            lines.append("（当前库内尚无有效考点，请先运行 `prep point import` 导入考点；导入后本文件会自动更新。）")
+            lines.append("（当前还没有考点，请让 Agent 根据课程材料整理考点；导入后本文件会自动更新。）")
         else:
             lines.append(f"（当前库内无有效考点；共有 {len(derived)} 个已停用或已拆分考点。）")
         return "\n".join(lines) + "\n"
@@ -132,7 +136,8 @@ def render_points_md(conn):
                       "| --- | --- | --- | --- |"]
             for pd, d in excluded:
                 code = _md_cell(pd["code"]) or "—"
-                name = f"~~{_md_cell(pd['name']).replace('~', '\\~')}~~"
+                name_cell = _md_cell(pd["name"]).replace("~", "\\~")
+                name = f"~~{name_cell}~~"
                 scope = _md_cell(pd["scope"])
                 note = _md_cell(pd["scope_note"]) or "—"
                 lines.append(f"| {code} | {name} | {scope} | {note} |")
@@ -196,10 +201,10 @@ def _roadmap_progress_text(progress):
     if progress["preliminary"]:
         parts.append(f"{progress['preliminary']} 初步过")
     if parts:
-        return f"{passed}/{total}（{' · '.join(parts)}）"
+        return f"已过 {passed}/{total}（{' · '.join(parts)}）"
     if total > 0 and progress["untested"] == total:
-        return f"0/{total} 未测"
-    return f"{passed}/{total}"
+        return f"已过 0/{total}（全部未测）"
+    return f"已过 {passed}/{total}"
 
 
 def render_outline_md(conn):
@@ -312,7 +317,7 @@ def cmd_status(args):
         if args.json:
             print(json.dumps({"initialized": False, "next": "prep init --name <课程名>"}, ensure_ascii=False))
         else:
-            print("未初始化：未找到 _agent/prep/prep.db。下一步：prep init --name <课程名>")
+            print("尚未建库（未找到 _agent/prep/prep.db）。默认先核对材料与考试范围，获确认或明确授权后再初始化。")
         return 0
     conn, paths = open_db(args.dir)
     course = course_dict(conn)
@@ -387,7 +392,7 @@ def cmd_status(args):
     if notes:
         lines.append("考情：" + (notes[:100] + "…" if len(notes) > 100 else notes))
     ratio_txt = f"{passed}/{total}（{passed / total:.0%}）" if total else "0/0"
-    lines.append("覆盖：" + ratio_txt + "　" + "　".join(
+    lines.append("已过 / 考内：" + ratio_txt + "　" + "　".join(
         f"权重{w} {by_weight[str(w)]['passed']}/{by_weight[str(w)]['total']}" for w in (3, 2, 1)))
     for ch in coverage["by_chapter"]:
         lines.append(f"  {ch['chapter']}：{ch['passed']}/{ch['total']}")
@@ -571,7 +576,13 @@ def build_points_md(conn):
 
 def part_feedback_lines(pmap, part, rows):
     sample = rows[0]
-    lines = ["**你的作答**", "", sample["answer_text"] or "（无文字作答）", ""]
+    if sample["answer_text"].strip():
+        answer_shown = sample["answer_text"]
+    elif sample["answer_refs"]:
+        answer_shown = "（见答卷附件）"
+    else:
+        answer_shown = "（本问没有作答记录）"
+    lines = ["**你的作答**", "", answer_shown, ""]
     if sample["answer_refs"]:
         lines += ["答卷附件：" + "、".join(sample["answer_refs"]), ""]
     lines += ["**判定**", ""]
@@ -587,7 +598,7 @@ def part_feedback_lines(pmap, part, rows):
     lines += ["**标准答案**", ""]
     if corr.get("erratum"):
         lines += [f"> 勘误：{corr['erratum']}", ""]
-    lines += [eff_a or "（无）", ""]
+    lines += [eff_a if eff_a.strip() else "（本问未附标准答案）", ""]
     if eff_r.strip():
         lines += [f"**采分点**：{eff_r}", ""]
     lines += ["**解析**", "", sample["analysis_md"], ""]
@@ -605,12 +616,14 @@ def build_feedback_md(conn, rid):
     rows_by_part = load_round_rows(conn, rid)
     pmap = points_map(conn)
     lines = [f"# {course['name']} · 第 {rid} 轮：{row['title']}", "",
-             f"> 批改时间：{fmt_time(row['graded_at'])}｜发布序 #{row['publish_seq']}", ""]
+             f"> 批改时间：{fmt_time(row['graded_at'])}", ""]
     for qi, q in enumerate(paper.get("questions", []), 1):
         lines.append(f"## 第 {qi} 题" + (f"：{q['title']}" if q.get("title") else ""))
         lines.append("")
         if q.get("stem"):
             lines += [q["stem"], ""]
+        if q.get("images"):
+            lines += [f"> 本题含 {len(q['images'])} 张题图（文本导出不含图片，请查看对应轮次网页或原始附件）。", ""]
         for pi, part in enumerate(q.get("parts", []), 1):
             lines += [f"### ({pi})", ""]
             if part.get("prompt"):
@@ -651,13 +664,15 @@ def build_mistakes_md(conn, items):
     pmap = points_map(conn)
     lines = [f"# {course['name']} · 错题汇总", ""]
     if not items:
-        lines += ["（当前没有未消缺口或活跃粗心的错题）", ""]
+        lines += ["（本次筛选没有找到错题。）", ""]
     for it in items:
         r, q, part, rows = it["round"], it["question"], it["part"], it["rows"]
-        title = f"## 第 {r['id']} 轮 · 第 {it['qi']} 题" + (f"：{q['title']}" if q.get("title") else "") + f" · 小问 {part['key']}"
+        title = f"## 第 {r['id']} 轮 · 第 {it['qi']} 题" + (f"：{q['title']}" if q.get("title") else "") + f" · 第 {it['part_index']} 问"
         lines += [title, ""]
         if q.get("stem"):
             lines += [q["stem"], ""]
+        if q.get("images"):
+            lines += [f"> 本题含 {len(q['images'])} 张题图（文本导出不含图片，请查看对应轮次网页或原始附件）。", ""]
         if part.get("prompt"):
             lines += [part["prompt"], ""]
         lines += part_feedback_lines(pmap, part, rows)

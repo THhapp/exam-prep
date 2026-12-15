@@ -32,7 +32,8 @@ def esc(text):
 
 
 def math_span(content, block):
-    return f'<span class="math" data-block="{1 if block else 0}">{esc(content.replace("\x00", "\n"))}</span>'
+    text = content.replace("\x00", "\n")
+    return f'<span class="math" data-block="{1 if block else 0}">{esc(text)}</span>'
 
 
 def _escaped(text, idx):
@@ -406,7 +407,7 @@ def figure_button(paths, filename, alt):
     try:
         uri = asset_data_uri(paths, filename)
     except (ValueError, OSError):
-        return f'<p class="erratum">附件缺失：{esc(filename)}（{esc(alt)}）</p>'
+        return f'<p class="erratum">{esc(alt)} 无法显示，请让 Agent 核对附件后重新生成页面。</p>'
     return f'<button class="figure" type="button"><img src="{uri}" alt="{esc(alt)}"></button>'
 
 
@@ -479,11 +480,9 @@ def _exam_due_badge(exam_date):
     except ValueError:
         return f'<span class="ov-due">{esc(exam_date)}</span>'
     if delta > 0:
-        txt = f"距考 {delta} 天"
-    elif delta == 0:
-        txt = "今日考试"
+        txt = f"生成时距考 {delta} 天"
     else:
-        txt = f"考试日 {exam_date[5:]}"
+        txt = f"考试日 {exam_date}"
     return f'<span class="ov-due" title="考试日期：{esc(exam_date)}">{esc(txt)}</span>'
 
 
@@ -621,7 +620,8 @@ def render_filter_bar(part_tokens_list, label="本轮诊断"):
     sep = '<span class="fb-sep" aria-hidden="true"></span>' if (verdict_btns and cause_btns) else ""
     all_btn = (f'<button type="button" class="f-chip is-active" data-filter="" aria-pressed="true">'
                f'全部<span class="f-cnt">{total}</span></button>')
-    return (f'<div id="filter-bar" class="filter-bar" role="toolbar" aria-label="按判定或错因筛选">'
+    return (f'<div id="filter-bar" class="filter-bar" role="toolbar" title="按考点判定筛选小问，同一问可归入多类" '
+            f'aria-label="按考点判定筛选小问，同一问可归入多类">'
             f'<span class="fb-title">{esc(label)}</span>{all_btn}'
             f'{"".join(verdict_btns)}{sep}{"".join(cause_btns)}</div>')
 
@@ -693,26 +693,38 @@ def render_assessment(paths, pmap, part, rows):
     for r in rows:
         name = pmap.get(r["point_id"], {}).get("name", f"p{r['point_id']}")
         tags = "".join(f'<span class="cause-tag">错因：{esc(c)}</span>' for c in r["causes"])
+        role = ('<span class="v-role">主测</span>' if r["is_main"]
+                else '<span class="v-role is-aux">辅测</span>')
         verdicts.append(f'<span class="verdict {R_CLASS[r["result"]]}"><span class="v-point">{esc(name)}</span>'
-                        f'<span class="badge">{esc(r["result"])}</span>{tags}</span>')
+                        f'{role}<span class="badge">{esc(r["result"])}</span>{tags}</span>')
     severity = _rows_severity(rows)
     sample = rows[0]
     refs_html = ""
     if not sample["answer_text"].strip() and sample["answer_refs"]:
         refs_html = "".join(figure_button(paths, fn, f"答卷 {k + 1}")
                             for k, fn in enumerate(sample["answer_refs"]))
+    if not sample["answer_text"].strip() and not refs_html:
+        answer_html = '<p class="muted-empty">本问没有作答记录</p>'
+    elif sample["answer_text"].strip():
+        answer_html = f'<div class="rich">{rich(sample["answer_text"])}</div>'
+    else:
+        answer_html = ""
     corr = part.get("correction") or {}
     eff_answer = corr.get("answer", part.get("answer", ""))
     eff_rubric = corr.get("rubric", part.get("rubric", ""))
     erratum = f'<div class="erratum">勘误：{esc(corr["erratum"])}</div>' if corr.get("erratum") else ""
+    if eff_answer.strip():
+        answer_md_html = f'<div class="rich">{rich(eff_answer)}</div>'
+    else:
+        answer_md_html = '<p class="muted-empty">本问未附标准答案</p>'
     rubric_html = (f'<div class="rubric-box"><span class="rubric-label">采分点</span>'
                    f'<div class="rich">{rich(eff_rubric)}</div></div>') if eff_rubric.strip() else ""
     return (f'<div class="assessment {severity}"><div class="assess-head">' + "".join(verdicts)
             + '</div><div class="pair">'
             f'<div class="pair-col"><div class="col-label">你的作答</div>'
-            f'<div class="rich">{rich(sample["answer_text"])}</div>{refs_html}</div>'
+            f'{answer_html}{refs_html}</div>'
             f'<div class="pair-col"><div class="col-label">标准答案</div>{erratum}'
-            f'<div class="rich">{rich(eff_answer)}</div>{rubric_html}</div>'
+            f'{answer_md_html}{rubric_html}</div>'
             '</div>'
             f'<div class="analysis"><div class="analysis-inner"><div class="col-label">解析</div>'
             f'<div class="rich">{rich(sample["analysis_md"])}</div></div></div>'
@@ -807,7 +819,8 @@ def render_mistakes_html(conn, paths, items):
                                    qid, h2, {part["key"]: rows}, f"m{k}-", start_part=it["part_index"], token_sink=token_sink)
         articles.append(art)
         nav.append(f'<a href="#{qid}">第 {r["id"]} 轮 · 题 {it["qi"]}</a>' + "".join(subs))
-    body = "".join(articles) or '<div class="empty-state"><h2>暂无错题</h2><p>当前没有未消缺口或活跃粗心的错题。</p></div>'
+    body = "".join(articles) or ('<div class="empty-state"><h2>暂无错题</h2>'
+                                 '<p>本次筛选没有找到错题。</p></div>')
     metrics = _overview_metrics(conn)
     return fill_template(f"{course['name']} · 错题本", f"{course['name']}　错题本", fmt_time(now_utc()),
                          "错题本", controls_html("错题本"), "".join(nav), body,

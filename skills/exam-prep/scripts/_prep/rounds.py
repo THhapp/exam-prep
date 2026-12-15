@@ -14,7 +14,6 @@ from .store import (
     as_choice,
     as_text,
     cleanup_unreferenced_assets,
-    course_dict,
     db_session,
     load_round_rows,
     now_utc,
@@ -119,7 +118,7 @@ def validate_paper(conn, paper):
                     if not (prow["criteria"] or "").strip():
                         raise ValueError(f"主测考点 p{pid} 的 criteria 为空，须先填写验收标准（{loc}）")
     if all_main == 0:
-        raise ValueError("整卷发布至少需要 1 个 is_main=true 的主测考点")
+        raise ValueError("草稿和发布卷都须至少有一个主测考点（is_main=true）")
 
 
 def paper_part_keys(paper):
@@ -367,10 +366,15 @@ def validate_round_state(paper, rows_by_part):
             if r["is_main"] not in (0, 1) or r["is_objective"] not in (0, 1):
                 raise ValueError(f"{where}：is_main/is_objective 必须为 0 或 1")
         if not sample["answer_text"].strip() and not sample["answer_refs"]:
-            all_skip = all(r["result"] in ("未做", "废题") for r in rows)
-            white = any(r["result"] == "有错" and not r["causes"] for r in rows)
-            if not (all_skip or white):
-                raise ValueError(f"小问 {pkey} 缺少作答：answer_text 或 answer_refs 至少一项非空（整问 未做/废题 或白卷 有错 causes=[] 除外）")
+            valid_blank = all(
+                r["result"] in ("未做", "废题") or (r["result"] == "有错" and not r["causes"])
+                for r in rows
+            )
+            if not valid_blank:
+                raise ValueError(
+                    f"小问 {pkey} 缺少作答：answer_text 或 answer_refs 至少一项非空"
+                    "（无作答且无附件时，全问所有考点仅可判 未做 / 废题 或白卷 有错 causes=[]）"
+                )
 
 
 def _resolve_entry_point(raw_entry, pkey, allowed_points, where, default_single=True):
@@ -604,11 +608,10 @@ def cmd_round_grade(args):
             sync_points_md(conn, paths)
         except (OSError, ValueError) as exc:
             md_failures.append(("考点.md", str(exc)))
-        if course_dict(conn)["roadmap"] or paths["outline_md"].exists():
-            try:
-                sync_outline_md(conn, paths)
-            except (OSError, ValueError) as exc:
-                md_failures.append(("备考纲要.md", str(exc)))
+        try:
+            sync_outline_md(conn, paths)
+        except (OSError, ValueError) as exc:
+            md_failures.append(("备考纲要.md", str(exc)))
         if page_failures or md_failures:
             page_detail = "；".join(page_failures)
             md_detail = "；".join(f"{name}：{msg}" for name, msg in md_failures)
@@ -616,8 +619,10 @@ def cmd_round_grade(args):
                 raise PageError(f"{action} 数据库已提交，但页面与 Markdown 写入失败（{page_detail}；{md_detail}）；"
                                 f"请解除占用后运行 `prep round show {rid} --html` 与 `prep sync` 重建，不要重复批改")
             if page_failures:
+                sync_note = ("；若本次改判改变了总进度，再运行 `prep sync` 刷新根页总览"
+                             if (root is not None and root["id"] != rid) else "")
                 raise PageError(f"{action} 数据库已提交，但页面写入失败（{page_detail}）；"
-                                f"请解除占用后运行 `prep round show {rid} --html` 重建页面，不要重复批改")
+                                f"请解除占用后运行 `prep round show {rid} --html` 重建页面{sync_note}，不要重复批改")
             raise PageError(f"{action} 数据库已提交（页面已更新），但 Markdown 同步失败（{md_detail}）；"
                             "请解除占用后运行 `prep sync` 重建派生文件，不要重复批改")
     print(json.dumps({"round_id": rid, "state": "已批改", "graded_parts": graded_parts,

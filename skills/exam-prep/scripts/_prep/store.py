@@ -25,8 +25,8 @@ FILTER_OPTIONS = [("r:有错", "有错"), ("r:粗心", "粗心"), ("r:非独立"
                   ("r:未做", "未做"), ("r:废题", "废题")] + [("c:" + c, c) for c in CAUSES]
 MAX_ID = 2 ** 63 - 1
 MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
-EMPTY_ROOT_HTML = ('<div class="empty-state"><h2>暂无待开练内容</h2>'
-                   '<p>当前没有待批改或已批改的练习轮次。请准备并发布一轮练习，本页会自动刷新为试卷。</p></div>')
+EMPTY_ROOT_HTML = ('<div class="empty-state"><h2>还没有可查看的练习</h2>'
+                   '<p>请让 Agent 发布一轮练习，随后刷新或重新打开本页。</p></div>')
 
 DDL = """
 CREATE TABLE course (
@@ -107,14 +107,14 @@ def parse_id(value, what="ID"):
     if isinstance(value, str):
         m = re.fullmatch(r"\s*[A-Za-z]?(\d+)\s*", value)
         if not m:
-            raise ValueError(f"{what} 不合法：{value!r}（应为正整数或 p12 / r3 形式）")
+            raise ValueError(f"{what} 不合法：{value!r}（请填正整数 ID，也可带单字母前缀如 p12 / r3）")
         value = int(m.group(1))
     if isinstance(value, int):
         if 0 < value <= MAX_ID:
             return value
         if value > MAX_ID:
             raise ValueError(f"{what} 超出范围：{value}（最大 {MAX_ID}）")
-    raise ValueError(f"{what} 不合法：{value!r}（应为正整数或 p12 / r3 形式）")
+    raise ValueError(f"{what} 不合法：{value!r}（请填正整数 ID，也可带单字母前缀如 p12 / r3）")
 
 
 def parse_id_list(text, what="IDS"):
@@ -178,7 +178,7 @@ def as_bool(value, where):
         return value
     if isinstance(value, int) and value in (0, 1):
         return bool(value)
-    raise ValueError(f"{where} 必须为布尔值 true/false")
+    raise ValueError(f"{where} 必须为布尔值 true / false（或整数 1 / 0）")
 
 
 def as_weight(value, where):
@@ -260,7 +260,7 @@ def open_db(course):
         conn.close()
         raise ValueError(
             f"课程库版本不兼容（user_version={uv}，需要 v0.4 结构含 roadmap_json）。"
-            "请备份旧库后重新初始化，或使用对应版本。")
+            "请用匹配版本打开旧课，或备份后在新的课程目录初始化。")
     _OPEN_DBS.append(conn)
     return conn, paths
 

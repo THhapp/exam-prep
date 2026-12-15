@@ -4,10 +4,10 @@
 
 ## 1. 进入取什么
 
-- `prep status --json`：从 `coverage` 看考内覆盖，从 `queues` 看 `retest / preliminary / untested / passed_with_slip`，从顶层看 `open_clues / active_round`。
-- `prep course show`：`exam_notes`（考试形式、题型、考场规定）与 `preferences`。
+- 复用当次最新的 `prep status --json`（尚未读取时执行）：从 `coverage` 看考内覆盖，从 `queues` 看 `retest / preliminary / untested / passed_with_slip`，从顶层看 `open_clues / active_round`。
+- 从同一回执的 `course` 读取 `exam_notes`（考试形式、题型、考场规定）与 `preferences`；需要原始轮次安排时再取 `prep course show --json`。
 - 需要逐轮证据时：`prep round list --json` 列出全部轮次，再对已批轮执行 `prep round show <id> --for-grade` 读取既有原答、判定、错因与解析。
-- 需要错题汇总时：文本用 `prep export mistakes --all`；全历史错题本 HTML 用 `prep export mistakes --all --html`（写入 `_agent/prep/views/mistakes.html`）。
+- 需要错题汇总时默认用文本 `prep export mistakes --all` 核对（文本不含题图，图表题对照对应轮次历史网页）；仅在学习者明确需要错题网页时再执行 `prep export mistakes --all --html`（固定覆写 `_agent/prep/views/mistakes.html`，且与 `--out` 互斥）。
 
 ## 2. 做什么判断
 
@@ -33,4 +33,4 @@
 
 **完成标志**：三段复盘已交付，且每个判断都能对应到 `prep status --json`、`prep round show <id> --for-grade` 或学习者回忆中的具体依据。
 
-**阻塞退路**：学习者回忆模糊或缺少题干时，只基于库内可核实证据作答并标明哪些属于推测；需要补充真考信息时一次问清 2–3 个关键点。
+**阻塞退路**：学习者回忆模糊或缺少题干时，只基于库内可核实证据作答并标明哪些属于推测；需要补充会改变复盘结论的真考信息时，尽量一次问清。
