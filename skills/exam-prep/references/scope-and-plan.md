@@ -6,7 +6,7 @@
 
 - **首次建库**：走完下面四步，产出考点目录、考情、计划与线索。
 - **补充材料**：只轻扫新增原件，按需 `prep point update`、`prep clue add`、`prep course set` 增量更新。
-- **调范围或权重**：用 `prep point update` 改 `scope`、`weight`、`scope_note`，在 `scope_note` 写明依据。
+- **调范围或权重**：用 `prep point update` 改 `scope`、`weight`、`scope_note`，在 `scope_note` 写明依据。调整前先核对待批改卷引用：被引用点暂缓改动 `criteria`、停用或拆分，主测点暂缓移出考内（先批完或经学习者确认撤卷后再处理受限项）；调权重后核对 `state_changes` 并说明进度变化。
 - **改计划与偏好**：用 `prep course set` 更新 `plan_md` 或 `preferences`。跨轮操作偏好（题量、节奏、呈现要求）写 `preferences`，阶段性章节安排写 `plan_md`；改 `preferences` 时先 `prep course show --json` 取旧数组，合并或覆写后整组提交。
 - **查现状**：用 `prep point list --chapter <c> --detail --json` 看现有考点，用 `prep clue list` 看未关线索。
 
@@ -47,7 +47,7 @@
 **建库自检**：
 
 - [ ] 每个考内考点都对应大纲或目录中的明确条目，无凭空点；
-- [ ] 大纲含「了解、理解、掌握」的条目全部保留 `scope='考内'`；
+- [ ] 大纲含「了解、理解、掌握」的条目默认保留 `scope='考内'`，逐项核对有明确排除依据的例外；
 - [ ] 即将开练章节的 `criteria` 全部写清可观察产出；
 - [ ] `exam_notes` 已写明权威优先级、材料身份与已知缺口。
 
@@ -60,16 +60,16 @@
 - 考场特殊规定（附表、计算器、答题形式等）；
 - 哪几章完全还没学过。
 
-每个问题都允许学习者回「不知道 / 先不管」。学习者明确未学过的章节记入 `clues`（保留在考内分母中，等学习者主动开始练习该章时用 `prep clue resolve` 核销或更新）；其余信息写入 `course.exam_notes` 或 `plan_md` 后进入建库产出。
+每个问题都允许学习者回「不知道 / 先不管」。未学章节仍计入考内范围，用 `prep clue add` 记录章节；学习者主动开始该章时，用 `prep clue resolve` 提交原线索 `id` 与非空 `resolution` 关闭，仍需追踪的内容另用 `prep clue add` 新建；其余信息写入 `course.exam_notes` 或 `plan_md` 后进入建库产出。
 
 ## 4. 产出什么结果
 
 1. `prep init --name <课程名> [--exam-date YYYY-MM-DD]` 初始化课程库；已有库时跳过并沿用。
 2. 列出目录骨架与考点清单供学习者快速过目，再批量 `prep point import`（JSON 数组，字段见 `prep guide init`）。
 3. `prep course set` 写入 `exam_notes`（权威优先级、材料身份与缺章、已知缺口、考场规定）、可选 `plan_md` 与 `preferences`。
-4. 批量 `prep clue add` 写入学习者薄弱线索与未学习章节。
+4. 有薄弱线索、未学章节或可查的单点疑问时，才用 `prep clue add` 提交非空数组（无线索时跳过）。
 5. 用 `prep status` 复核，向学习者简述范围、缺口与下一步；需要调整时用 `prep point update`、`prep point split <id>`、`prep point delete <id>`（仅删零引用误建点）。
 
-**完成标志**：`prep status --json` 返回 `initialized: true`，考内考点、`exam_notes`、计划与线索均已落库，命令回执无未处理 `warnings`。
+**完成标志**：用 `prep status --json` 确认 `initialized: true`，核对考内考点、`exam_notes` 与本次实际新增的线索；制定了计划时用 `prep course show --json` 核对 `course.plan_md`；逐条处理回执中的 `warnings`。
 
 **阻塞退路**：材料缺页或身份不明时一次问清；重型扫描件报成本询问；学习者选择暂不处理时记 1 句背景后照常推进。

@@ -4,11 +4,11 @@
 
 ## 1. 进入取什么（先看证据，再动笔出题）
 
-1. 跑 `prep status --json`（可先跑 `prep status` 看概览；`active_causes`、`preliminary_reasons`、`weight` 仅在 `--json` 中完整给出；限定章节时加 `--chapter <c>`），取回全量未达标队列（`待复测` / `初步过` / `未测`）、`passed_with_slip`、完整 `exam_notes`、`preferences` 与未关 `clues`。
+1. 跑 `prep status --json`（限定章节时加 `--chapter "<完整章名>"`），从 `queues` 取 `retest / preliminary / untested / passed_with_slip`（队列项含 `active_causes / preliminary_reasons / weight`），从 `course` 取 `exam_notes / preferences`，从顶层取 `open_clues / active_round`，覆盖率看 `coverage`。
 2. 选定候选考点后，调用 `prep point list --ids <...> --detail --json`（或 `--chapter <c> --detail --json`、`--state 待复测 --detail --json`），拉回目标 `criteria`、`source`、`recent_questions`（最近出过的题干摘要）与 `last_error`（上次具体错误）。
 3. 首次进入某章时核对 T2 本课材料：查本章课件、习题与笔记，核对本课定义、符号、典型例题与特殊约定；按需补齐空 `criteria` 或用 `prep point split <id>` 拆细（`待批改` 轮次引用的考点保持原状）。
 
-**选题优先级**：在未达标队列中，先清 `待复测`（带活跃错因的优先），再安排 `初步过` 的二验（看 `preliminary_reasons` 是核心二验、客观二验还是双因），其余名额按章节顺序与权重推进 `未测`；`passed_with_slip` 中的考点结合最近一轮粗心点判断是否需要顺带巩固。学习者 `preferences` 与 `exam_notes` 中标明的题型、节奏和考场规定优先于默认安排。学习者限定了范围（如只练某章、只清旧错）时按限定筛选候选队列。
+**选题优先级**：先按学习者指定范围筛选；默认跳过 `open_clues` 中明确未学且尚未主动开练的章节（仍保留其考内范围，开练时关闭对应线索）。常规微练先分配 1–2 个复习名额，名额内先取带活跃错因的 `待复测` 点，再取其余 `待复测` 点与 `初步过` 点（看 `preliminary_reasons` 区分核心二验、客观二验或双因）；其余名额按章节顺序与权重推进 `未测` 点，一侧不足时互相补足。`passed_with_slip` 结合最近粗心点按需巩固；题型与节奏优先服从 `preferences` 与 `exam_notes`。
 
 **题目与小问拆分**：同一背景或数据要求分别计算多个结果时，建一个 `question`，下挂多个可独立作答与评分的 `part`；同一问的多步推理保留在一个 `part` 内，用 `rubric` 采分点区分，不重复建点。
 
@@ -18,18 +18,18 @@
 
 - **常规滚动微练（4–5 题）**：默认安排 1–2 个有价值的旧错或待二验点，其余推进新内容；两侧数量不足时互相补足，不为凑比例重复出题；学习者指定只扫新章或只清旧错时直接照办。
 - **跨点综合大题（1–2 道，每道 3–4 问）**：基于真实条件依赖、方法辨别或模块核心流程串联多个考点。无真题、全课平权 `weight=2` 时同样可按学科核心依赖构造高难综合题，题面按综合练习表述，不冒充真考常见串法。
-- **学习者说「开始 Day 1 / 第 X 章」**：立刻拆出 15–25 分钟的下一流水轮次（如「第 1 轮」）并开练。
+- **学习者说「开始 Day 1 / 第 X 章」**：按当前进度准备下一轮 15–25 分钟的练习。
 - **示范与热身题**：全新复杂流程首遇可先出示范题，把示范题标为 `is_main: false`（不计独立胜场）。
 
 **题型与目标证明能力对齐**：发布前逐个核对每个 `is_main: true` 的考点：本题可观察到的产出能否证明其 `criteria`？若 `criteria` 要求独立推导或构造过程，只选最终结论的纯选择题应标 `is_main: false`。推导、算法与代码类目标分别用过程推导、算法设计或可运行代码来考；电路图、拓扑图、表结构类目标用对应图表或建模题来考。优先选择能区分目标表现的题目；边界数据只在有助于区分解法时加入。
 
-**客观题标记 `is_objective`**：每个小问的每个考点在 `points[]` 中显式写 `is_objective`（缺省 `false`）。只凭最终结果判分、看不到推导、作图或代码过程证据的题（选择、填空、纯数值结论等）标 `true`，该考点须跨轮再验；能观察到推导、构造、作图、代码或 SQL 过程证据的题标 `false`。该字段发布后只读，必须在草稿阶段一次核准。
+**客观题标记 `is_objective`**：每个小问的每个考点在 `points[]` 中显式写 `is_objective`（缺省 `false`）。只凭最终结果判分、看不到推导、作图或代码过程证据的题（选择、填空、纯数值结论等）标 `true`，仅靠一轮客观主测全对不能达标（是否还需再验看 `queues.preliminary` 与该点的 `preliminary_reasons`）；能观察到推导、构造、作图、代码或 SQL 过程证据的题标 `false`。该字段发布后只读，必须在草稿阶段一次核准。
 
 **复测变式铁律**：复测题针对上次暴露的实际缺口设计——缺条件识别就改条件呈现方式，缺方法迁移就改问题结构。不默认仅换数字重出原题。
 
 **题面与答案隔离**：题干与小问只写作答所需条件、单位与交付要求；解法提示、采分点与依据留在 `answer`、`rubric` 等不公开字段，页面发卷时会自动剥离。
 
-**微生成概念快筛、最佳考察优先、最小充分规模**：
+**快速检查概念、按目标选题、保留必要数据**：
 
 - 真考无选择题时，概念快筛用极短简答、填空或判断＋一句话说理；仅当真考含选择、或做边界对比需要时，出带「一句话理由」的选择题。
 - 该画图、写表、推导、写代码或 SQL 的题照常出，提交形式交学习者自选（拍照、文本均可）。
@@ -63,11 +63,11 @@
 
 ## 4. 产出什么结果
 
-1. `prep round draft`（首次）或 `prep round update <id>`（改稿）写入完整 `title` 与 `questions` 载荷：本地题图路径直接传入 `images`，由程序复制到 `_agent/prep/assets/<sha256前16位>.<ext>`；`title` 写明轮次序号与章节或主题。核对草稿中各 `points[]` 的 `is_main` / `is_objective`，并核对命令返回的 `round_id`、`parts` 与 `warnings`，有 `warnings` 时逐条处理。
-2. 核验无误后执行 `prep round publish <id>`，确认返回 `state` 为 `待批改`、`publish_seq` 已分配，且根页面 `练习.html` 更新成功。
-3. 页面写入失败时按提示执行 `prep round show --html` 恢复根页：已批改轮用 `prep round show <id> --html` 重建 `_agent/prep/views/r<id>.html`（匹配根轮时同步根页），待批改轮带 `<id> --html` 同样重建根页，再通知学习者。
+1. 首次 `prep round draft` 提交 `title` 与 `questions`：标题只写章节或主题（页面自动加轮号）；本地题图路径放入 `questions[].images` 数组，由程序复制到 `_agent/prep/assets/<sha256前16位>.<ext>`。改稿用 `prep round update <id>`：只改标题只传 `title`，改题须按草稿白名单重组完整 `questions`（去掉 `round show <id>` 回读附加的 `effective_*`、`original_*`、`correction`）。核对回执的 `round_id`、小问键 `parts` 与 `warnings`（有 `warnings` 逐条处理），再用 `prep round show <id>` 核对最终题面、主辅测与客观标记。
+2. 发布前查看 `active_round`（同时只能有一份待批改卷）；确认无阻滞后执行 `prep round publish <id>`，核对返回 `state` 为 `待批改`、`publish_seq` 已分配，且根页面 `练习.html` 更新成功。
+3. 发布或删卷报错明确已提交但写页失败时，排除障碍后执行 `prep round show --html` 恢复根页（无需重发），核对后再通知学习者。
 4. 用 2–3 句直白汉语告知开练：轮次与标题、题量、建议用时、作答方式（对话回复或上传照片）；同时把完整题面呈现在对话中。
 
-**完成标志**：`prep round draft` 返回 `round_id` 与全部 `parts`；`prep round publish <id>` 返回 `state: "待批改"` 与递增 `publish_seq`，学习者已收到完整题面。
+**完成标志**：草稿回执含 `round_id` 与全部小问键 `parts`；发布后核对该轮为 `待批改`、已分配 `publish_seq`、根页与完整题面已交付（发布顺序按现存轮次计算，撤卷后序号可能复用，定位轮次一律用 `round_id`）。
 
-**阻塞退路**：材料无法核实或原图缺失时先向学习者问清，或换用有依据的题型；目标考点 `criteria` 为空时先用 `prep point update` 补齐再出主测题；材料口径冲突时按 `exam_notes` 的权威优先级取高者；`prep round update <id>` 仅对 `草稿` 生效；待批改轮需撤回或改题时先向学习者确认，执行 `prep round delete <id>`（仅 `草稿` / `待批改` 可删，删后刷新根页并释放活跃槽位）再重新 `draft` / `publish`；`已批改` 轮禁止删除，需重练只能新建轮次。
+**阻塞退路**：材料无法核实或原图缺失时先向学习者问清，或换用有依据的题型；目标考点 `criteria` 为空时先用 `prep point update` 补齐再出主测题；材料口径冲突时按 `exam_notes` 的权威优先级取高者；`prep round update <id>` 仅对 `草稿` 生效；已有 `待批改` 卷时可先拟新草稿，待旧卷批完或经学习者确认撤回后再发布；仅 `草稿` / `待批改` 卷可用 `prep round delete <id>` 删除，核对 `deleted`、`root_round_id` 与根页（单纯撤卷到此结束，换题才重拟、重验并发布）；`已批改` 轮禁止删除，需重练另建轮次。

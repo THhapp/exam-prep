@@ -4,7 +4,7 @@
 
 ## 1. 进入取什么
 
-- `prep status --json`：考内覆盖、未达标队列、`passed_with_slip`、`open_clues` 与活跃轮次。
+- `prep status --json`：从 `coverage` 看考内覆盖，从 `queues` 看 `retest / preliminary / untested / passed_with_slip`，从顶层看 `open_clues / active_round`。
 - `prep course show`：`exam_notes`（考试形式、题型、考场规定）与 `preferences`。
 - 需要逐轮证据时：`prep round list --json` 列出全部轮次，再对已批轮执行 `prep round show <id> --for-grade` 读取既有原答、判定、错因与解析。
 - 需要错题汇总时：文本用 `prep export mistakes --all`；全历史错题本 HTML 用 `prep export mistakes --all --html`（写入 `_agent/prep/views/mistakes.html`）。
@@ -14,7 +14,7 @@
 对照学习者回忆的真考试卷与库内 `points / grades / causes`，围绕三件事下判断：
 
 1. **真考题型与备考覆盖盲区**：真考实际考了哪些题型与要求；哪些考内考点尚未测到、仍 `待复测` 或未达标；哪些考点的 `criteria` 深度与真考要求存在差距。
-2. **实际高频丢分错因**：按 `记忆 / 原理 / 方法 / 审题 / 计算 / 漏写` 汇总活跃错因，区分能力缺口与执行失误，点出最常见的前 1–2 项。
+2. **实际高频丢分错因**：按真考回忆逐问核对可确认的失分原因（同问同类只计一次），有足够证据再列最常见的 1–2 项；练习历史另按已批轮的 `existing_grades` 统计（按轮次、小问与错因去重）；`active_causes` 仅用于说明当前仍未消除的复测原因。
 3. **已达标仍失分的原因**：核对当时通过的条件与真考条件的差异，区分条件变化、迁移不足与考场执行失误。
 
 区分确凿回忆、推测与未知项；缺少题干或评分依据时如实标未知，只谈可核实的覆盖与错因。
@@ -28,7 +28,7 @@
 在对话中交付一份简明复盘，按三段组织（按需裁剪，不凑篇幅）：
 
 1. 真考题型与覆盖盲区对照；
-2. 实际高频丢分错因与典型例子；
+2. 分列可确认的真考失分与练习中反复出现的错误（证据不足时只举能核实的例子）；
 3. 对下一门课或下一阶段的 2–3 条可复用改进，写清具体做法与执行时机。
 
 **完成标志**：三段复盘已交付，且每个判断都能对应到 `prep status --json`、`prep round show <id> --for-grade` 或学习者回忆中的具体依据。

@@ -1,12 +1,12 @@
 ---
 name: exam-prep
 description: >-
-  面向闭卷理解、推导与计算类课程的期末/考前自测与刷题验收系统：盘点课程材料、
-  建考点与范围、出题验算、批改闭卷作答、错题滚动复测、争议改判与考后复盘。Use when
-  a learner is preparing for a closed-book exam (期末复习、刷题、模拟卷、错题复测),
-  authoring practice rounds, grading their practice answers, or tracking weak points.
-  Do not use for teacher exam authoring, standalone coding projects, generic homework
-  grading, paper writing/translation, or casual single-question concept Q&A.
+  面向学习者的闭卷期末与考前自测刷题系统：核对课程范围、建考点与计划、出题验算、
+  批改闭卷作答、错题滚动复测、争议改判、标答与采分点勘误及考后复盘。Use when a
+  learner prepares for a closed-book exam or sends follow-ups like "接着刷上轮错题",
+  "这问判错了", or "只改标答". Do not use for teacher exam authoring, ordinary
+  homework grading, standalone coding projects, paper writing/translation, or
+  casual single-question concept Q&A.
 ---
 
 # 考前练习 · exam-prep
@@ -29,15 +29,15 @@ description: >-
 
 - 闭卷独立作答是唯一的掌握证据；阅读、示范题、看答案、自评与外部聊天记录只作参考。
 - 范围、考频、题型与作业题号只写有材料依据的内容，缺处如实标未知，绝不编造。
-- 跨轮有效的操作偏好或纠偏，用 `prep course set` 写入 `preferences`（≤8 条短句，单条 ≤60 字，整组替换；冲突时合并同义项或覆写冲突项，保留其余项）。偏好只控呈现与节奏（How），能力标签与客观闭卷验收标准（What）保持不变。
+- 跨轮呈现与节奏偏好先从 `prep course show --json` 读取 `course.preferences`，合并同义项、更新冲突项、保留其他项，再用 `prep course set` 整组替换。最多 8 条，每条 1–60 字且非空白；仍超限时保留原组，请学习者选择取舍。能力或人格标签不写入偏好，闭卷验收标准保持不变。
 
 ## 接手第一步
 
 每次接手先执行 `prep status`，按返回值分流：
 
 - 返回未初始化（`--json` 中 `initialized: false`）→ 进入阶段 1 建库。
-- 存在 `待批改` 轮次 → 用 `prep round show <id> --for-grade` 取回冻结卷面，按学习者意图重述题面（不泄露标答）或收卷批改。
-- 文本摘要被截断或用户限定了筛选范围 → 补读 `prep status --json`（限定章节时加 `--chapter <c>`）或 `prep course show`。
+- 存在 `待批改` 轮次 → 从 `active_round.id` 用 `prep round show <id> --for-grade` 取回冻结卷面，按学习者意图仅重述公开题面（不泄露标答）或收卷批改；已有待批改卷时不直接发布第二份。
+- 队列或线索截断、按章筛选时补读 `prep status --json`（按章加 `--chapter "<完整章名>"`）；只补考情、偏好或计划时读 `prep course show --json`。
 
 ## 阶段路由
 
@@ -63,4 +63,4 @@ description: >-
 | `status` | `prep status [--chapter <c>] [--json]`：进度、队列、线索、活跃轮 |
 | `export` | `prep export` 下辖 `points` / `plan` / `feedback` / `mistakes`：导出材料 |
 
-参数细节与载荷结构一律走 `prep guide <phase>`。每阶段收尾核对命令回执与页面更新；页面写入失败时先用 `prep round show --html` 恢复根页：已批改轮用 `prep round show <id> --html` 重建 `_agent/prep/views/r<id>.html`（匹配根轮时同步根页），待批改轮带 `<id> --html` 同样重建根页，之后再继续。
+参数细节与载荷结构一律走 `prep guide <phase>`。报错明确已建库或已提交时，排除页面写入障碍后只修页面：初始化、发布、删除用 `prep round show --html`，批改或改判用 `prep round show <id> --html`，并用 `prep status --json` 核对当前轮；未提交的校验错误按提示修正输入。

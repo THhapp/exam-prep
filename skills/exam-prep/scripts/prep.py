@@ -2263,16 +2263,16 @@ GUIDE_POINTS = [
      "scope": "考内", "weight": 2, "source": "通用教材 1.2"},
 ]
 GUIDE_DRAFT = {
-    "title": "第 1 轮：斜面受力与匀变速运动",
+    "title": "斜面受力与匀变速运动",
     "questions": [{
         "key": "q1", "title": "斜面上的滑块运动",
         "stem": r"质量 $m = 2\text{ kg}$ 的滑块从倾角 $\theta = 30^\circ$ 的光滑斜面顶端由静止下滑，斜面长 $L = 4\text{ m}$，取 $g = 10\text{ m/s}^2$。",
         "parts": [
-            {"key": "q1.1", "prompt": "画出滑块的受力示意图，求滑块沿斜面下滑的加速度大小。",
+            {"key": "q1.1", "prompt": "分别写出滑块沿斜面方向和垂直斜面方向的受力方程，求滑块沿斜面下滑的加速度大小。",
              "points": [{"point_id": 1, "is_main": True, "is_objective": False},
                         {"point_id": 2, "is_main": False, "is_objective": False}],
              "answer": r"滑块受重力与斜面支持力，沿斜面方向合力为 $mg\sin\theta$，故 $a = g\sin\theta = 5\text{ m/s}^2$。",
-             "rubric": "受力图完整（重力、支持力），加速度大小与方向均正确。"},
+             "rubric": r"沿斜面与垂直斜面方向的受力方程均正确（沿斜面：$mg\sin\theta = ma$；垂直斜面：$N = mg\cos\theta$），加速度大小与方向均正确。"},
             {"key": "q1.2", "prompt": "求滑块滑到底端所用的时间及到达底端时的速度大小。",
              "points": [{"point_id": 2, "is_main": True, "is_objective": True}],
              "answer": r"由 $L = \frac{1}{2}at^2$ 得 $t = \sqrt{2L/a} \approx 1.26\text{ s}$，速度 $v = at \approx 6.32\text{ m/s}$。",
@@ -2296,7 +2296,7 @@ GUIDE_REGRADE = {
         "correction": {"rubric": "允许写出公式与中间结果，但最终时间与速度须在合理近似范围内。",
                        "erratum": "补充等价近似采分说明，原题干与标答数值不变。"},
         "results": [{"point_id": 2, "result": "粗心", "causes": ["计算"]}],
-        "analysis_md": "复核原答后确认公式代入正确、仅最终数值计算笔误，改判粗心（计算）。",
+        "analysis_md": "原答公式选用正确，但代入 L=4、a=5 后开方计算笔误：t = √(2L/a) ≈ 1.26 s，v = at ≈ 6.32 m/s，原答 1.2 s、6 m/s 偏小。\n\n自检动作：算出 t 后立即用 v = at 回代并验证 ½at² = L，确认数值落在合理近似范围内。",
     }],
 }
 GUIDE_COURSE_SET = {
@@ -2321,19 +2321,19 @@ GUIDE_POINT_SPLIT = [
     {"name": "匀变速直线运动基本公式", "criteria": "给定初速度、加速度与时间，能求出末速度与位移。"},
     {"name": "位移与速度关系推理", "criteria": "给定初速度、加速度与位移，能求出时间与末速度。"},
 ]
-GUIDE_ROUND_UPDATE = {"title": "第 1 轮：斜面受力与匀变速运动（修订版）"}
+GUIDE_ROUND_UPDATE = {"title": "斜面受力与匀变速运动（修订版）"}
 
 GUIDE_COMMANDS = {
     "init": ["init --name <课程名> [--exam-date YYYY-MM-DD]", "course show [--json]",
-             "course set [--file <path> | --stdin]", "point import [--file <path> | --stdin]",
+             "course set (--file <path> | --stdin)", "point import (--file <path> | --stdin)",
              "point list [--chapter <c>] [--state <未测|待复测|初步过|已过>] [--ids 1,2] [--detail] [--json]",
-             "point update [--file <path> | --stdin]", "point split <id> [--file <path> | --stdin]",
-             "point delete <id>", "clue add [--file <path> | --stdin]", "clue list [--all] [--json]",
-             "clue resolve [--file <path> | --stdin]", "status [--chapter <c>] [--json]"],
-    "practice": ["round draft [--file <path> | --stdin]", "round update <id> [--file <path> | --stdin]",
+             "point update (--file <path> | --stdin)", "point split <id> (--file <path> | --stdin)",
+             "point delete <id>", "clue add (--file <path> | --stdin)", "clue list [--all] [--json]",
+             "clue resolve (--file <path> | --stdin)", "status [--chapter <c>] [--json]"],
+    "practice": ["round draft (--file <path> | --stdin)", "round update <id> (--file <path> | --stdin)",
                  "round publish <id>", "round list [--json]", "round show <id> [--for-grade] [--json]",
                  "round show [<id>] --html", "round delete <id>"],
-    "grade": ["round grade <id> [--file <path> | --stdin]", "round show <id> [--for-grade] [--json]",
+    "grade": ["round grade <id> (--file <path> | --stdin)", "round show <id> [--for-grade] [--json]",
               "round show --html", "round show <id> --html", "status [--chapter <c>] [--json]",
               "export points [--out <path>]", "export plan [--out <path>]",
               "export feedback --round <id> [--out <path>]", "export mistakes [--all] [--html | --out <path>]"],
@@ -2358,15 +2358,15 @@ GUIDE_FIELDS = {
                          "questions[].parts[].points[].point_id/is_main/is_objective"],
                         ["title", "questions", "questions[].key", "questions[].parts[].key",
                          "questions[].parts[].prompt", "questions[].parts[].points[].point_id"],
-                        "is_main 默认 true；is_objective 默认 false；title/stem/answer/rubric 默认空串；images 支持 .png/.jpg/.jpeg/.webp/.gif，复制到 _agent/prep/assets/"),
+                        "is_main 默认 true；is_objective 默认 false；questions[].title/stem/answer/rubric 默认空串；images 支持 .png/.jpg/.jpeg/.webp/.gif，复制到 _agent/prep/assets/"),
         "round update": (["title", "questions"], [],
                          "至少提供 title 或 questions 之一；仅草稿可改，questions 为整组替换并重新校验"),
     },
     "grade": {
         "round grade 首次": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
                               "causes", "correction", "point_id", "is_main", "is_objective"],
-                             ["parts[].part 全量覆盖全部小问与考点", "result（单考点）或 results[]（多考点）", "correction.erratum"],
-                             "causes 默认 []；answer_text/analysis_md 默认空串；answer_refs 为字符串或数组；is_main 省略继承卷面（默认 true），显式仅允许主降辅 true→false；is_objective 只读继承卷面（默认 false）；correction 可选 answer/rubric，erratum 必填"),
+                             ["parts[].part 全量覆盖全部小问与考点", "result（单考点）或 results[]（多考点）", "analysis_md（每问非空）", "correction.erratum"],
+                             "causes 默认 []；answer_text 默认空串，analysis_md 必填非空；answer_refs 为字符串或数组；is_main 省略继承卷面（默认 true），显式仅允许主降辅 true→false；is_objective 只读继承卷面（默认 false）；correction 可选 answer/rubric，erratum 必填"),
         "round grade 改判": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
                               "causes", "correction", "point_id", "is_main", "is_objective"],
                              ["parts[].part（仅既有键，禁补插）", "改 result 时显式提供新 causes；correction.erratum"],
