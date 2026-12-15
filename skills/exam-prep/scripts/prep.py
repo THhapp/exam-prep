@@ -8,7 +8,6 @@ import html
 import json
 import os
 import re
-import shutil
 import sqlite3
 import sys
 import tempfile
@@ -29,6 +28,10 @@ EXECUTION = ("审题", "计算", "漏写")
 R_CLASS = {"全对": "v-ok", "粗心": "v-slip", "有错": "v-err", "非独立": "v-dep", "未做": "v-skip", "废题": "v-void"}
 FILTER_OPTIONS = [("r:有错", "有错"), ("r:粗心", "粗心"), ("r:非独立", "非独立"), ("r:全对", "全对"),
                   ("r:未做", "未做"), ("r:废题", "废题")] + [("c:" + c, c) for c in CAUSES]
+MAX_ID = 2 ** 63 - 1
+MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
+EMPTY_ROOT_HTML = ('<div class="empty-state"><h2>暂无待开练内容</h2>'
+                   '<p>当前没有待批改或已批改的练习轮次。请准备并发布一轮练习，本页会自动刷新为试卷。</p></div>')
 
 DDL = """
 CREATE TABLE course (
@@ -95,9 +98,7 @@ class PageError(ValueError):
     """数据库已提交但页面写入失败，携带恢复提示。"""
 
 
-# ---------------------------------------------------------------------------
-# 基础工具：时间、ID、JSON 输入与文本校验
-# ---------------------------------------------------------------------------
+# -------------------- 基础工具：时间、ID、JSON 输入与文本校验 --------------------
 def now_utc():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -109,13 +110,16 @@ def today_local():
 def parse_id(value, what="ID"):
     if isinstance(value, bool):
         raise ValueError(f"{what} 不能是布尔值")
-    if isinstance(value, int):
-        if value > 0:
-            return value
-    elif isinstance(value, str):
+    if isinstance(value, str):
         m = re.fullmatch(r"\s*[A-Za-z]?(\d+)\s*", value)
-        if m and int(m.group(1)) > 0:
-            return int(m.group(1))
+        if not m:
+            raise ValueError(f"{what} 不合法：{value!r}（应为正整数或 p12 / r3 形式）")
+        value = int(m.group(1))
+    if isinstance(value, int):
+        if 0 < value <= MAX_ID:
+            return value
+        if value > MAX_ID:
+            raise ValueError(f"{what} 超出范围：{value}（最大 {MAX_ID}）")
     raise ValueError(f"{what} 不合法：{value!r}（应为正整数或 p12 / r3 形式）")
 
 
@@ -138,10 +142,13 @@ def check_control_chars(obj, path=""):
             o = ord(ch)
             if o <= 8 or o in (11, 12) or 14 <= o <= 31:
                 raise ValueError(
-                    f"字段 {path or '$'} 含非法控制字符 U+{o:04X}（多为 JSON 中未双写的单反斜杠 LaTeX，如 \\f/\\b/\\t；请写成双反斜杠 \\\\...）")
+                    f"字段 {path or '$'} 含非法控制字符 U+{o:04X}（{ch!r}，值 {obj!r}）。"
+                    "多因 JSON 中未双写的单反斜杠 LaTeX（如 \\f、\\b）被解析成控制字符；请改写成双反斜杠 \\\\...")
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            check_control_chars(v, f"{path}.{k}" if path else str(k))
+            key = k if isinstance(k, str) else str(k)
+            check_control_chars(key, f"{path}.键 {key!r}" if path else f"键 {key!r}")
+            check_control_chars(v, f"{path}.{key}" if path else key)
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
             check_control_chars(v, f"{path}[{i}]")
@@ -192,12 +199,22 @@ def as_choice(value, choices, where):
     return value
 
 
+def parse_exam_date(value, where):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError(f"{where} 必须为 YYYY-MM-DD")
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"{where} 不是合法日期")
+    return value
+
+
 def reject_unknown(obj, allowed, where):
     if not isinstance(obj, dict):
         raise ValueError(f"{where} 必须为 JSON 对象")
     extra = [k for k in obj if k not in allowed]
     if extra:
-        raise ValueError(f"{where} 含未知字段：{', '.join(map(str, extra))}（允许：{', '.join(allowed)}）")
+        raise ValueError(f"{where} 含未知字段：{', '.join(repr(k) for k in extra)}（允许：{', '.join(allowed)}）")
 
 
 def read_payload(args, required=True):
@@ -224,14 +241,15 @@ def read_payload(args, required=True):
     return data
 
 
-# ---------------------------------------------------------------------------
-# 数据库与课程
-# ---------------------------------------------------------------------------
+# -------------------- 数据库与课程 --------------------
 def prep_paths(course):
     root = Path(course).resolve()
     base = root / "_agent" / "prep"
     return {"root": root, "base": base, "db": base / "prep.db", "assets": base / "assets",
             "views": base / "views", "root_page": root / "练习.html"}
+
+
+_OPEN_DBS = []
 
 
 def open_db(course):
@@ -241,7 +259,32 @@ def open_db(course):
     conn = sqlite3.connect(str(paths["db"]))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    _OPEN_DBS.append(conn)
     return conn, paths
+
+
+@contextlib.contextmanager
+def db_session(course):
+    conn, paths = open_db(course)
+    try:
+        yield conn, paths
+    finally:
+        _OPEN_DBS.remove(conn)
+        conn.close()
+
+
+def close_open_dbs():
+    while _OPEN_DBS:
+        conn = _OPEN_DBS.pop()
+        with contextlib.suppress(sqlite3.Error):
+            conn.close()
+
+
+def _write_or_raise(path, text, label):
+    try:
+        write_page(path, text)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{label} {path} 失败：{exc}") from None
 
 
 def init_course(args):
@@ -250,15 +293,8 @@ def init_course(args):
         raise ValueError(f"库已存在：{paths['db']}，拒绝覆盖")
     name = as_text(args.name, "--name", required=True)
     check_control_chars(name, "name")
-    exam_date = None
-    if args.exam_date is not None:
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.exam_date):
-            raise ValueError("--exam-date 必须为 YYYY-MM-DD")
-        try:
-            datetime.strptime(args.exam_date, "%Y-%m-%d")
-        except ValueError:
-            raise ValueError("--exam-date 不是合法日期")
-        exam_date = args.exam_date
+    exam_date = parse_exam_date(args.exam_date, "--exam-date") if args.exam_date is not None else None
+    page = fill_template(f"{name} · 待开练", f"{name}　待开练", "", "待开练", "", "", EMPTY_ROOT_HTML)
     paths["assets"].mkdir(parents=True, exist_ok=True)
     paths["views"].mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(paths["db"]))
@@ -270,10 +306,10 @@ def init_course(args):
         conn.commit()
     finally:
         conn.close()
-    write_page(paths["root_page"], fill_template(
-        f"{name} · 待开练", f"{name}　待开练", "", "待开练", "", "",
-        '<div class="empty-state"><h2>暂无待开练内容</h2>'
-        '<p>当前没有待批改或已批改的练习轮次。请准备并发布一轮练习，本页会自动刷新为试卷。</p></div>'))
+    try:
+        _write_or_raise(paths["root_page"], page, "写入根页")
+    except ValueError as exc:
+        raise ValueError(f"init 已创建数据库，但{exc}。请执行 `prep round show --html` 重建根页；不要重复运行 init。")
     print(json.dumps({"ok": True, "db": "_agent/prep/prep.db",
                       "course": {"name": name, "exam_date": exam_date}}, ensure_ascii=False))
     return 0
@@ -311,20 +347,9 @@ def cmd_course_set(args):
     updates = {}
     if "name" in payload:
         updates["name"] = as_text(payload["name"], "name", required=True)
-        scan_math_warnings(payload["name"], "name", warnings)
     if "exam_date" in payload:
         v = payload["exam_date"]
-        if v in (None, ""):
-            updates["exam_date"] = None
-        else:
-            v = as_text(v, "exam_date")
-            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
-                raise ValueError("exam_date 必须为 YYYY-MM-DD 或 null")
-            try:
-                datetime.strptime(v, "%Y-%m-%d")
-            except ValueError:
-                raise ValueError("exam_date 不是合法日期")
-            updates["exam_date"] = v
+        updates["exam_date"] = None if v in (None, "") else parse_exam_date(as_text(v, "exam_date"), "exam_date")
     for field in ("exam_notes", "plan_md"):
         if field in payload:
             v = payload[field]
@@ -334,22 +359,21 @@ def cmd_course_set(args):
             scan_math_warnings(updates[field], field, warnings)
     if "preferences" in payload:
         v = payload["preferences"]
+        cur_txt = json.dumps(current["preferences"], ensure_ascii=False)
         if not isinstance(v, list):
-            raise ValueError(f"preferences 必须为字符串数组；当前偏好：{json.dumps(current['preferences'], ensure_ascii=False)}")
-        bad = None
-        if len(v) > 8:
-            bad = f"preferences 最多 8 条，收到 {len(v)} 条"
-        else:
-            for i, item in enumerate(v):
-                if not isinstance(item, str) or not item.strip():
-                    bad = f"preferences[{i}] 必须为非空字符串"
-                    break
-                if len(item) > 60:
-                    bad = f"preferences[{i}] 超过 60 字"
-                    break
+            raise ValueError(f"preferences 必须为字符串数组；当前偏好：{cur_txt}")
+        bad = f"preferences 最多 8 条，收到 {len(v)} 条" if len(v) > 8 else None
+        for i, item in enumerate(v):
+            if bad:
+                break
+            if not isinstance(item, str) or not item.strip():
+                bad = f"preferences[{i}] 必须为非空字符串"
+            elif len(item) > 60:
+                bad = f"preferences[{i}] 超过 60 字"
+            else:
                 scan_math_warnings(item, f"preferences[{i}]", warnings)
         if bad:
-            raise ValueError(f"{bad}；当前偏好：{json.dumps(current['preferences'], ensure_ascii=False)}")
+            raise ValueError(f"{bad}；当前偏好：{cur_txt}")
         updates["preferences_json"] = json.dumps(v, ensure_ascii=False)
     if not updates:
         raise ValueError("course set 未提供任何可更新字段")
@@ -365,15 +389,13 @@ def cmd_course_set(args):
     return 0
 
 
-# ---------------------------------------------------------------------------
-# 按轮聚合派生纯函数
-# ---------------------------------------------------------------------------
+# -------------------- 按轮聚合派生纯函数 --------------------
 def _local_date(ts):
     dt = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone()
     return dt.date()
 
 
-def derive_point(point, round_rows, latest_graded_seq, today):
+def derive_point(point, round_rows, today):
     """按 publish_seq 升序聚合该考点全部已批改证据；同轮行顺序完全无关。"""
     today = today or today_local()
     groups = {}
@@ -465,8 +487,8 @@ def derive_point(point, round_rows, latest_graded_seq, today):
 
 
 def load_graded_evidence(conn):
-    graded_rounds = [dict(r) for r in conn.execute(
-        "SELECT id, publish_seq, graded_at, published_at FROM rounds WHERE state = '已批改' ORDER BY publish_seq")]
+    seqs = [r["publish_seq"] for r in conn.execute(
+        "SELECT publish_seq FROM rounds WHERE state = '已批改' ORDER BY publish_seq")]
     rows = conn.execute(
         "SELECT g.*, r.publish_seq, r.graded_at, r.published_at FROM grades g "
         "JOIN rounds r ON r.id = g.round_id WHERE r.state = '已批改' ORDER BY r.publish_seq, g.part_key, g.point_id"
@@ -478,19 +500,18 @@ def load_graded_evidence(conn):
                 "is_main": r["is_main"], "is_objective": r["is_objective"], "result": r["result"],
                 "causes": json.loads(r["causes_json"])}
         by_point.setdefault(r["point_id"], []).append(item)
-    return graded_rounds, by_point
+    return seqs, by_point
 
 
 def derive_all(conn):
-    graded_rounds, by_point = load_graded_evidence(conn)
-    seqs = [r["publish_seq"] for r in graded_rounds]
+    seqs, by_point = load_graded_evidence(conn)
     today = today_local()
     out = {}
     for p in conn.execute("SELECT * FROM points ORDER BY id"):
         pd = dict(p)
-        d = derive_point(pd, by_point.get(pd["id"], []), seqs[-1] if seqs else None, today)
+        d = derive_point(pd, by_point.get(pd["id"], []), today)
         seq = d["last_activity_seq"]
-        d["rounds_since_activity"] = 0 if seq is None else sum(1 for s in seqs if s > seq)
+        d["rounds_since_activity"] = sum(1 for s in seqs if s > seq) if seq is not None else 0
         out[pd["id"]] = (pd, d)
     return out
 
@@ -508,47 +529,61 @@ def point_view(pd, d):
     return item
 
 
-# ---------------------------------------------------------------------------
-# 考点与线索
-# ---------------------------------------------------------------------------
-POINT_IMPORT_FIELDS = ("chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source")
-POINT_UPDATE_FIELDS = ("chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source", "status")
+# -------------------- 考点与线索 --------------------
+POINT_FIELDS = ("chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source")
+TEXT_POINT_FIELDS = ("chapter", "code", "name", "criteria", "scope_note", "source")
+POINT_IMPORT_FIELDS = POINT_FIELDS
+POINT_UPDATE_FIELDS = POINT_FIELDS + ("status",)
+POINT_IMPORT_DEFAULTS = {"code": "", "criteria": "", "scope": "考内", "weight": 2, "scope_note": "", "source": ""}
+
+
+def _point_fields(item, where, defaults=None, required=()):
+    for req in required:
+        if req not in item:
+            raise ValueError(f"{where} 缺少必填字段 {req}")
+    defaults = defaults or {}
+    out = {}
+    for field in POINT_FIELDS:
+        if field in item:
+            val = item[field]
+            if field == "scope":
+                out[field] = as_choice(val, SCOPES, f"{where}.scope")
+            elif field == "weight":
+                out[field] = as_weight(val, f"{where}.weight")
+            else:
+                out[field] = as_text(val, f"{where}.{field}", required=field in ("chapter", "name"))
+        elif field in defaults:
+            out[field] = defaults[field]
+    return out
+
+
+def _scan_point_warnings(row, where, warnings, only=None):
+    for field in TEXT_POINT_FIELDS:
+        if field in row and (only is None or field in only):
+            scan_math_warnings(row[field], f"{where}.{field}", warnings)
 
 
 def cmd_point_import(args):
     data = read_payload(args)
     if not isinstance(data, list) or not data:
         raise ValueError("point import 输入必须为非空 JSON 数组")
-    conn, _ = open_db(args.dir)
     now = now_utc()
-    ids, warnings, rows = [], [], []
+    rows, ids, warnings = [], [], []
     for i, item in enumerate(data):
         where = f"[{i}]"
         reject_unknown(item, POINT_IMPORT_FIELDS, where)
-        for req in ("chapter", "name"):
-            if req not in item:
-                raise ValueError(f"{where} 缺少必填字段 {req}")
-        row = {
-            "chapter": as_text(item["chapter"], f"{where}.chapter", required=True),
-            "code": as_text(item.get("code", ""), f"{where}.code"),
-            "name": as_text(item["name"], f"{where}.name", required=True),
-            "criteria": as_text(item.get("criteria", ""), f"{where}.criteria"),
-            "scope": as_choice(item.get("scope", "考内"), SCOPES, f"{where}.scope"),
-            "weight": as_weight(item.get("weight", 2), f"{where}.weight"),
-            "scope_note": as_text(item.get("scope_note", ""), f"{where}.scope_note"),
-            "source": as_text(item.get("source", ""), f"{where}.source"),
-        }
-        for f in ("name", "criteria", "scope_note", "source"):
-            scan_math_warnings(row[f], f"{where}.{f}", warnings)
+        row = _point_fields(item, where, POINT_IMPORT_DEFAULTS, required=("chapter", "name"))
+        _scan_point_warnings(row, where, warnings)
         rows.append(row)
-    with conn:
-        for row in rows:
-            cur = conn.execute(
-                "INSERT INTO points(chapter, code, name, criteria, scope, weight, scope_note, source, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '有效', ?)",
-                (row["chapter"], row["code"], row["name"], row["criteria"], row["scope"], row["weight"],
-                 row["scope_note"], row["source"], now))
-            ids.append(cur.lastrowid)
+    with db_session(args.dir) as (conn, _):
+        with conn:
+            for row in rows:
+                cur = conn.execute(
+                    "INSERT INTO points(chapter, code, name, criteria, scope, weight, scope_note, source, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '有效', ?)",
+                    (row["chapter"], row["code"], row["name"], row["criteria"], row["scope"], row["weight"],
+                     row["scope_note"], row["source"], now))
+                ids.append(cur.lastrowid)
     print(json.dumps({"imported": ids, "warnings": warnings}, ensure_ascii=False))
     return 0
 
@@ -641,6 +676,17 @@ def cmd_point_list(args):
                   + (f"｜错因：{','.join(it['active_causes'])}" if it["active_causes"] else ""))
             if args.detail:
                 print(f"    criteria: {it['criteria'] or '（未填写）'}")
+                if it["source"]:
+                    print(f"    source: {it['source']}")
+                recent = it["recent_questions"]
+                if recent:
+                    print("    recent_questions:")
+                    for rq in recent:
+                        label = rq["question_title"] or rq["question_key"] or f"第{rq['question_index']}题"
+                        summary = rq["prompt"] or rq["stem_summary"]
+                        print(f"      r{rq['round_id']} {rq['part_key']} {label}：{summary}")
+                else:
+                    print("    recent_questions: （无）")
                 if it["last_error"]:
                     print(f"    last_error: r{it['last_error']['round_id']} {it['last_error']['part_key']} "
                           f"{it['last_error']['result']} {it['last_error']['analysis_md']}")
@@ -673,14 +719,8 @@ def cmd_point_update(args):
             raise ValueError(f"{where} 只给了 id，未提供任何更新字段")
         pd, _ = derived_before[pid]
         new = {k: pd[k] for k in POINT_UPDATE_FIELDS}
-        for field in ("chapter", "code", "name", "criteria", "scope_note", "source"):
-            if field in item:
-                new[field] = as_text(item[field], f"{where}.{field}", required=field in ("chapter", "name"))
-                scan_math_warnings(new[field], f"{where}.{field}", warnings)
-        if "scope" in item:
-            new["scope"] = as_choice(item["scope"], SCOPES, f"{where}.scope")
-        if "weight" in item:
-            new["weight"] = as_weight(item["weight"], f"{where}.weight")
+        new.update(_point_fields(item, where, {}))
+        _scan_point_warnings(new, where, warnings, only=item)
         if "status" in item:
             v = item["status"]
             if v == "已拆分":
@@ -696,10 +736,10 @@ def cmd_point_update(args):
                 raise ValueError(f"{where}：考点 p{pid} 被待批改轮次 r{refs[pid][0][0]} 引用，禁止修改或清空 criteria")
             if new["scope"] != "考内" and any(is_main for _, _, is_main in refs[pid]):
                 raise ValueError(f"{where}：考点 p{pid} 是待批改轮次主测考点，禁止移出 '考内'")
-        # 已发布历史 + 有效考内禁止清空 criteria
-        if new["status"] == "有效" and new["scope"] == "考内" and pd["criteria"].strip() and not new["criteria"].strip():
+        # 有发布历史的考点不得以空 criteria 处于 '有效'/'考内'（含先停用清空再恢复的绕过）
+        if new["status"] == "有效" and new["scope"] == "考内" and not new["criteria"].strip():
             if point_has_published_history(conn, pid):
-                raise ValueError(f"{where}：考点 p{pid} 已有已发布历史，禁止清空 criteria（实质变更请停用旧点并新建）")
+                raise ValueError(f"{where}：考点 p{pid} 已有已发布历史，禁止以空 criteria 处于 '有效'/'考内'（实质变更请停用旧点并新建）")
         plans.append((pid, new))
     with conn:
         for pid, new in plans:
@@ -741,23 +781,13 @@ def cmd_point_split(args):
         r_id, part_key, _ = refs[pid][0]
         raise ValueError(f"考点 p{pid} 被待批改轮次 r{r_id} 的小问 {part_key} 引用，禁止拆分")
     warnings, children = [], []
-    allowed = ("chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source")
+    defaults = {"chapter": parent["chapter"], "scope": parent["scope"], "weight": parent["weight"],
+                "code": "", "criteria": "", "scope_note": "", "source": ""}
     for i, item in enumerate(data):
         where = f"[{i}]"
-        reject_unknown(item, allowed, where)
-        if "name" not in item:
-            raise ValueError(f"{where} 缺少必填字段 name")
-        child = {
-            "chapter": as_text(item.get("chapter", parent["chapter"]), f"{where}.chapter", required=True),
-            "code": as_text(item.get("code", ""), f"{where}.code"),
-            "name": as_text(item["name"], f"{where}.name", required=True),
-            "criteria": as_text(item.get("criteria", ""), f"{where}.criteria"),
-            "scope": as_choice(item.get("scope", parent["scope"]), SCOPES, f"{where}.scope"),
-            "weight": as_weight(item.get("weight", parent["weight"]), f"{where}.weight"),
-            "scope_note": as_text(item.get("scope_note", ""), f"{where}.scope_note"),
-            "source": as_text(item.get("source", ""), f"{where}.source"),
-        }
-        scan_math_warnings(child["criteria"], f"{where}.criteria", warnings)
+        reject_unknown(item, POINT_FIELDS, where)
+        child = _point_fields(item, where, defaults, required=("name",))
+        _scan_point_warnings(child, where, warnings)
         children.append(child)
     affected = [dict(r) for r in conn.execute(
         "SELECT id, point_id, chapter, content, source, created_at FROM clues WHERE resolved = 0 AND point_id = ? ORDER BY id", (pid,))]
@@ -806,7 +836,7 @@ def cmd_clue_add(args):
         raise ValueError("clue add 输入必须为非空 JSON 数组")
     conn, _ = open_db(args.dir)
     now = now_utc()
-    rows = []
+    rows, warnings = [], []
     for i, item in enumerate(data):
         where = f"[{i}]"
         reject_unknown(item, ("chapter", "point_id", "content", "source"), where)
@@ -815,6 +845,8 @@ def cmd_clue_add(args):
         content = as_text(item["content"], f"{where}.content", required=True)
         chapter = as_text(item.get("chapter", ""), f"{where}.chapter")
         source = as_text(item.get("source", ""), f"{where}.source")
+        for field, value in (("content", content), ("chapter", chapter), ("source", source)):
+            scan_math_warnings(value, f"{where}.{field}", warnings)
         point_id = None
         if item.get("point_id") is not None:
             point_id = parse_id(item["point_id"], f"{where}.point_id")
@@ -828,7 +860,10 @@ def cmd_clue_add(args):
                 "INSERT INTO clues(point_id, chapter, content, source, resolved, resolution, created_at) "
                 "VALUES (?, ?, ?, ?, 0, '', ?)", row)
             ids.append(cur.lastrowid)
-    print(json.dumps({"added": ids}, ensure_ascii=False))
+    result = {"added": ids}
+    if warnings:
+        result["warnings"] = warnings
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
@@ -883,10 +918,20 @@ def cmd_clue_resolve(args):
     return 0
 
 
-# ---------------------------------------------------------------------------
-# 轮次卷面：资产、规范化、原列表门禁
-# ---------------------------------------------------------------------------
-def store_asset(paths, raw, where="图片"):
+# -------------------- 轮次卷面：资产、规范化、原列表门禁 --------------------
+def _check_image_suffix(path, where):
+    if path.suffix.lower() not in MIME:
+        raise ValueError(
+            f"{where} 图片格式不受支持：{path.suffix or '(无扩展名)'}（支持 .png/.jpg/.jpeg/.webp/.gif）")
+
+
+def _cleanup_assets(created):
+    for p in created:
+        with contextlib.suppress(OSError):
+            p.unlink()
+
+
+def store_asset(paths, raw, where="图片", created=None):
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"{where} 路径必须为非空字符串")
     p = Path(raw)
@@ -895,19 +940,23 @@ def store_asset(paths, raw, where="图片"):
         if candidate.is_file():
             p = candidate
     if p.is_file():
+        _check_image_suffix(p, where)
         data = p.read_bytes()
         fname = hashlib.sha256(data).hexdigest()[:16] + p.suffix.lower()
         dest = paths["assets"] / fname
         if not dest.exists():
             paths["assets"].mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
+            if created is not None:
+                created.append(dest)
         return fname
     if Path(raw).name == raw and (paths["assets"] / raw).is_file():
+        _check_image_suffix(Path(raw), where)
         return raw
     raise ValueError(f"{where} 文件不存在：{raw}")
 
 
-def process_refs(paths, value, where):
+def process_refs(paths, value, where, created=None):
     if value is None:
         return []
     if isinstance(value, str):
@@ -916,10 +965,10 @@ def process_refs(paths, value, where):
         items = value
     else:
         raise ValueError(f"{where} 必须为字符串或字符串数组")
-    return [store_asset(paths, item, f"{where}[{k}]") for k, item in enumerate(items)]
+    return [store_asset(paths, item, f"{where}[{k}]", created) for k, item in enumerate(items)]
 
 
-def normalize_questions(conn, paths, raw_questions, warnings):
+def normalize_questions(paths, raw_questions, warnings, created=None):
     if not isinstance(raw_questions, list) or not raw_questions:
         raise ValueError("questions 必须为非空数组")
     q_keys, questions = set(), []
@@ -939,7 +988,7 @@ def normalize_questions(conn, paths, raw_questions, warnings):
         raw_images = raw_q.get("images", [])
         if not isinstance(raw_images, list):
             raise ValueError(f"{qw}.images 必须为字符串数组")
-        images = [store_asset(paths, img, f"{qw}.images[{k}]") for k, img in enumerate(raw_images)]
+        images = [store_asset(paths, img, f"{qw}.images[{k}]", created) for k, img in enumerate(raw_images)]
         raw_parts = raw_q.get("parts")
         if not isinstance(raw_parts, list) or not raw_parts:
             raise ValueError(f"{qw}.parts 必须为非空数组")
@@ -950,6 +999,7 @@ def normalize_questions(conn, paths, raw_questions, warnings):
             if "key" not in raw_p:
                 raise ValueError(f"{pw} 缺少必填字段 key")
             pkey = as_text(raw_p["key"], f"{pw}.key", required=True)
+            loc = f"{pw}（小问 {pkey}）"
             prompt = as_text(raw_p.get("prompt", ""), f"{pw}.prompt", required=True)
             scan_math_warnings(prompt, f"{pw}.prompt", warnings)
             answer = as_text(raw_p.get("answer", ""), f"{pw}.answer")
@@ -958,7 +1008,7 @@ def normalize_questions(conn, paths, raw_questions, warnings):
             scan_math_warnings(rubric, f"{pw}.rubric", warnings)
             raw_points = raw_p.get("points")
             if not isinstance(raw_points, list) or not raw_points:
-                raise ValueError(f"{pw}.points 必须为非空数组（小问需至少关联 1 个考点）")
+                raise ValueError(f"{loc}.points 不能为空（每问至少关联 1 个考点）")
             points, seen_pts = [], set()
             for ki, raw_pt in enumerate(raw_points):
                 kw = f"{pw}.points[{ki}]"
@@ -978,22 +1028,12 @@ def normalize_questions(conn, paths, raw_questions, warnings):
 
 
 def validate_paper(conn, paper):
-    """卷面原列表完整性门禁：结构、键唯一、全量有效引用、主测考内非空 criteria、至少 1 主测。"""
-    questions = paper.get("questions")
-    if not isinstance(questions, list) or not questions:
-        raise ValueError("卷面 questions 不能为空")
-    part_locations = {}
-    all_main = 0
-    for qi, q in enumerate(questions):
+    """卷面原列表完整性门禁：小问键唯一、全量有效引用、主测考内非空 criteria、至少 1 主测。"""
+    part_locations, all_main = {}, 0
+    for qi, q in enumerate(paper.get("questions", [])):
         qw = f"questions[{qi}]"
-        parts = q.get("parts")
-        if not isinstance(parts, list) or not parts:
-            raise ValueError(f"{qw}.parts 不能为空")
-        for pi, part in enumerate(parts):
-            pw = f"{qw}.parts[{pi}]"
+        for pi, part in enumerate(q.get("parts", [])):
             pkey = part.get("key")
-            if not isinstance(pkey, str) or not pkey.strip():
-                raise ValueError(f"{pw}.key 不能为空")
             loc = f"{qw}.parts[{pi}]（小问 {pkey}）"
             if pkey in part_locations:
                 raise ValueError(f"小问键 '{pkey}' 重复：{part_locations[pkey]} 与 {loc}")
@@ -1001,12 +1041,8 @@ def validate_paper(conn, paper):
             pts = part.get("points")
             if not isinstance(pts, list) or not pts:
                 raise ValueError(f"{loc}.points 不能为空（每问至少关联 1 个考点）")
-            seen = set()
             for ki, pt in enumerate(pts):
                 pid = parse_id(pt["point_id"], f"{loc}.points[{ki}].point_id")
-                if pid in seen:
-                    raise ValueError(f"{loc}.points 考点 p{pid} 在同问内重复")
-                seen.add(pid)
                 prow = conn.execute("SELECT * FROM points WHERE id = ?", (pid,)).fetchone()
                 if prow is None:
                     raise ValueError(f"卷面引用考点 p{pid} 不存在（{loc}）")
@@ -1031,6 +1067,11 @@ def draft_reminder(part_keys):
             "修改草稿后须重新验算。发布前核对全部引用考点有效、主测考点为 '考内' 且 criteria 非空。")
 
 
+def _draft_response(rid, paper, warnings):
+    keys = paper_part_keys(paper)
+    return {"round_id": rid, "state": "草稿", "parts": keys, "warnings": warnings, "reminder": draft_reminder(keys)}
+
+
 def round_view(row):
     return {"id": row["id"], "title": row["title"], "state": row["state"], "publish_seq": row["publish_seq"],
             "created_at": row["created_at"], "published_at": row["published_at"], "graded_at": row["graded_at"]}
@@ -1042,18 +1083,20 @@ def cmd_round_draft(args):
     if "title" not in payload or "questions" not in payload:
         raise ValueError("round draft 必须提供 title 与 questions")
     title = as_text(payload["title"], "title", required=True)
-    warnings = []
+    warnings, created = [], []
     scan_math_warnings(title, "title", warnings)
-    conn, paths = open_db(args.dir)
-    paper = normalize_questions(conn, paths, payload["questions"], warnings)
-    validate_paper(conn, paper)
-    now = now_utc()
-    with conn:
-        cur = conn.execute("INSERT INTO rounds(title, state, paper_json, created_at) VALUES (?, '草稿', ?, ?)",
-                           (title, json.dumps(paper, ensure_ascii=False), now))
-        rid = cur.lastrowid
-    print(json.dumps({"round_id": rid, "state": "草稿", "parts": paper_part_keys(paper), "warnings": warnings,
-                      "reminder": draft_reminder(paper_part_keys(paper))}, ensure_ascii=False))
+    with db_session(args.dir) as (conn, paths):
+        try:
+            paper = normalize_questions(paths, payload["questions"], warnings, created)
+            validate_paper(conn, paper)
+            with conn:
+                cur = conn.execute("INSERT INTO rounds(title, state, paper_json, created_at) VALUES (?, '草稿', ?, ?)",
+                                   (title, json.dumps(paper, ensure_ascii=False), now_utc()))
+                rid = cur.lastrowid
+        except BaseException:
+            _cleanup_assets(created)
+            raise
+    print(json.dumps(_draft_response(rid, paper, warnings), ensure_ascii=False))
     return 0
 
 
@@ -1063,26 +1106,29 @@ def cmd_round_update(args):
     reject_unknown(payload, ("title", "questions"), "round update")
     if "title" not in payload and "questions" not in payload:
         raise ValueError("round update 至少提供 title 或 questions 之一")
-    conn, paths = open_db(args.dir)
-    row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
-    if row is None:
-        raise ValueError(f"轮次 r{rid} 不存在")
-    if row["state"] != "草稿":
-        raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，仅草稿可修改")
-    title = row["title"]
-    paper = json.loads(row["paper_json"])
-    warnings = []
-    if "title" in payload:
-        title = as_text(payload["title"], "title", required=True)
-        scan_math_warnings(title, "title", warnings)
-    if "questions" in payload:
-        paper = normalize_questions(conn, paths, payload["questions"], warnings)
-        validate_paper(conn, paper)
-    with conn:
-        conn.execute("UPDATE rounds SET title = ?, paper_json = ? WHERE id = ?",
-                     (title, json.dumps(paper, ensure_ascii=False), rid))
-    print(json.dumps({"round_id": rid, "state": "草稿", "parts": paper_part_keys(paper), "warnings": warnings,
-                      "reminder": draft_reminder(paper_part_keys(paper))}, ensure_ascii=False))
+    warnings, created = [], []
+    with db_session(args.dir) as (conn, paths):
+        row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
+        if row is None:
+            raise ValueError(f"轮次 r{rid} 不存在")
+        if row["state"] != "草稿":
+            raise ValueError(f"轮次 r{rid} 状态为 {row['state']}，仅草稿可修改")
+        title = row["title"]
+        paper = json.loads(row["paper_json"])
+        if "title" in payload:
+            title = as_text(payload["title"], "title", required=True)
+            scan_math_warnings(title, "title", warnings)
+        try:
+            if "questions" in payload:
+                paper = normalize_questions(paths, payload["questions"], warnings, created)
+                validate_paper(conn, paper)
+            with conn:
+                conn.execute("UPDATE rounds SET title = ?, paper_json = ? WHERE id = ?",
+                             (title, json.dumps(paper, ensure_ascii=False), rid))
+        except BaseException:
+            _cleanup_assets(created)
+            raise
+    print(json.dumps(_draft_response(rid, paper, warnings), ensure_ascii=False))
     return 0
 
 
@@ -1135,7 +1181,6 @@ def cmd_round_publish(args):
 
 
 def scan_paper_warnings(paper, warnings):
-    scan_math_warnings(paper.get("title", ""), "title", warnings)
     for qi, q in enumerate(paper.get("questions", [])):
         scan_math_warnings(q.get("title", ""), f"questions[{qi}].title", warnings)
         scan_math_warnings(q.get("stem", ""), f"questions[{qi}].stem", warnings)
@@ -1179,9 +1224,7 @@ def cmd_round_delete(args):
     return 0
 
 
-# ---------------------------------------------------------------------------
-# 批改：判定校验、首次全量、封闭域局部改判
-# ---------------------------------------------------------------------------
+# -------------------- 批改：判定校验、首次全量、封闭域局部改判 --------------------
 GRADE_PART_KEYS = ("part", "answer_text", "answer_refs", "analysis_md", "results", "result", "causes",
                    "correction", "point_id", "is_main", "is_objective")
 RESULT_ENTRY_KEYS = ("point_id", "result", "causes", "is_main", "is_objective")
@@ -1287,107 +1330,19 @@ def _resolve_entry_point(raw_entry, pkey, allowed_points, where, default_single=
     return pid
 
 
-def first_grade(conn, paths, row, paper, parts_in, warnings):
-    rid = row["id"]
-    parts = paper_part_map(paper)
-    rows_by_part = {}
-    seen_parts = set()
-    for i, item in enumerate(parts_in):
-        where = f"parts[{i}]"
-        reject_unknown(item, GRADE_PART_KEYS, where)
-        if "part" not in item:
-            raise ValueError(f"{where} 缺少必填字段 part")
-        pkey = as_text(item["part"], f"{where}.part", required=True)
-        if pkey in seen_parts:
-            raise ValueError(f"{where}.part 重复：{pkey}")
-        seen_parts.add(pkey)
-        if pkey not in parts:
-            raise ValueError(f"{where}.part 小问 {pkey} 不存在于卷面（多余项）")
-        part = parts[pkey]
-        expected = [pt["point_id"] for pt in part["points"]]
-        answer_text = as_text(item.get("answer_text", ""), f"{where}.answer_text")
-        scan_math_warnings(answer_text, f"{where}.answer_text", warnings)
-        refs = process_refs(paths, item.get("answer_refs", []), f"{where}.answer_refs")
-        analysis_md = as_text(item.get("analysis_md", ""), f"{where}.analysis_md")
-        scan_math_warnings(analysis_md, f"{where}.analysis_md", warnings)
-        if "correction" in item:
-            corr = parse_correction(item["correction"], f"{where}.correction", part.get("correction"))
-            for k in ("answer", "rubric", "erratum"):
-                scan_math_warnings(corr.get(k, ""), f"{where}.correction.{k}", warnings)
-            part["correction"] = corr
-        if "results" in item and "result" in item:
-            raise ValueError(f"{where} 不能同时提供 result 与 results")
-        if "results" in item:
-            if any(k in item for k in ("causes", "point_id", "is_main", "is_objective")):
-                raise ValueError(f"{where} 使用 results 数组时不要在 part 层写 causes/point_id/is_main/is_objective")
-            raw_results = item["results"]
-            if not isinstance(raw_results, list) or not raw_results:
-                raise ValueError(f"{where}.results 必须为非空数组")
-            entries = raw_results
-        elif "result" in item:
-            if len(expected) != 1:
-                raise ValueError(f"{where} 小问 {pkey} 关联 {len(expected)} 个考点，须用 results 数组逐一判定")
-            if "point_id" in item and parse_id(item["point_id"], f"{where}.point_id") != expected[0]:
-                raise ValueError(f"{where}.point_id 与小问 {pkey} 唯一考点 p{expected[0]} 不符")
-            entry = {"point_id": expected[0], "result": item["result"]}
-            if "causes" in item:
-                entry["causes"] = item["causes"]
-            for k in ("is_main", "is_objective"):
-                if k in item:
-                    entry[k] = item[k]
-            entries = [entry]
-        else:
-            raise ValueError(f"{where} 首次批改缺少 result 或 results（须覆盖小问 {pkey} 全部考点：{expected}）")
-        rows, seen_pts = [], set()
-        for k, raw in enumerate(entries):
-            ew = f"{where}.results[{k}]" if "results" in item else where
-            reject_unknown(raw, RESULT_ENTRY_KEYS, ew)
-            pid = _resolve_entry_point(raw, pkey, expected, ew)
-            if pid in seen_pts:
-                raise ValueError(f"{ew} 考点 p{pid} 重复判定")
-            seen_pts.add(pid)
-            if "result" not in raw:
-                raise ValueError(f"{ew}.result 必填")
-            result = as_choice(raw["result"], RESULTS, f"{ew}.result")
-            causes = parse_causes(raw.get("causes", []), f"{ew}.causes")
-            paper_pt = next(pt for pt in part["points"] if pt["point_id"] == pid)
-            is_main = 1 if paper_pt["is_main"] else 0
-            is_objective = 1 if paper_pt["is_objective"] else 0
-            if "is_main" in raw and int(as_bool(raw["is_main"], f"{ew}.is_main")) != is_main:
-                raise ValueError(f"{ew}.is_main 首次批改严格继承卷面（{is_main}），不可修改")
-            if "is_objective" in raw and int(as_bool(raw["is_objective"], f"{ew}.is_objective")) != is_objective:
-                raise ValueError(f"{ew}.is_objective 只读，严格继承卷面（{is_objective}）")
-            rows.append({"point_id": pid, "is_main": is_main, "is_objective": is_objective,
-                         "answer_text": answer_text, "answer_refs": refs, "result": result,
-                         "causes": causes, "analysis_md": analysis_md})
-        missing = [p for p in expected if p not in seen_pts]
-        if missing:
-            raise ValueError(f"{where}.part 小问 {pkey} 漏评考点：{', '.join('p' + str(m) for m in missing)}")
-        rows_by_part[pkey] = rows
-    missing_parts = [k for k in parts if k not in seen_parts]
-    if missing_parts:
-        exp = [f"{k}->p{p['point_id']}" for k in missing_parts for p in parts[k]["points"]]
-        raise ValueError(f"首次批改漏评：小问 {', '.join(missing_parts)}（预期键：{', '.join(exp)}）")
-    validate_round_state(paper, rows_by_part)
-    now = now_utc()
-    with conn:
-        for pkey, rows in rows_by_part.items():
-            for r in rows:
-                conn.execute(
-                    "INSERT INTO grades(round_id, part_key, point_id, is_main, is_objective, answer_text, "
-                    "answer_refs_json, result, causes_json, analysis_md) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (rid, pkey, r["point_id"], r["is_main"], r["is_objective"], r["answer_text"],
-                     json.dumps(r["answer_refs"], ensure_ascii=False), r["result"],
-                     json.dumps(r["causes"], ensure_ascii=False), r["analysis_md"]))
-        conn.execute("UPDATE rounds SET state = '已批改', graded_at = ? WHERE id = ? AND state = '待批改'", (now, rid))
-        conn.execute("UPDATE rounds SET paper_json = ? WHERE id = ?", (json.dumps(paper, ensure_ascii=False), rid))
-    return len(rows_by_part)
+def _change_is_main(want, current, pid, where):
+    if want == bool(current):
+        return int(want)
+    if want:
+        raise ValueError(f"{where}.is_main：辅测考点 p{pid} 严禁升为主测（is_main 仅允许单向主降辅 true→false）")
+    return 0
 
 
-def regrade(conn, paths, row, paper, parts_in, warnings):
+def submit_grade(conn, paths, row, paper, parts_in, warnings, created):
     rid = row["id"]
+    is_first = row["state"] == "待批改"
     parts = paper_part_map(paper)
-    rows_by_part = load_round_rows(conn, rid)
+    rows_by_part = {} if is_first else load_round_rows(conn, rid)
     touched, seen_parts = 0, set()
     for i, item in enumerate(parts_in):
         where = f"parts[{i}]"
@@ -1396,32 +1351,39 @@ def regrade(conn, paths, row, paper, parts_in, warnings):
             raise ValueError(f"{where} 缺少必填字段 part")
         pkey = as_text(item["part"], f"{where}.part", required=True)
         if pkey in seen_parts:
-            raise ValueError(f"{where}.part 重复提交：{pkey}")
+            raise ValueError(f"{where}.part {'重复' if is_first else '重复提交'}：{pkey}")
         seen_parts.add(pkey)
-        if pkey not in rows_by_part:
-            raise ValueError(f"{where}.part 小问 {pkey} 不存在于本轮的既有 grades 行（禁止补插）")
-        if pkey not in parts:
-            raise ValueError(f"{where}.part 小问 {pkey} 不存在于冻结卷面")
-        rows = rows_by_part[pkey]
-        existing_points = [r["point_id"] for r in rows]
+        if is_first:
+            if pkey not in parts:
+                raise ValueError(f"{where}.part 小问 {pkey} 不存在于卷面（多余项）")
+            expected = [pt["point_id"] for pt in parts[pkey]["points"]]
+            rows = []
+        else:
+            if pkey not in rows_by_part:
+                raise ValueError(f"{where}.part 小问 {pkey} 不存在于本轮的既有 grades 行（禁止补插）")
+            if pkey not in parts:
+                raise ValueError(f"{where}.part 小问 {pkey} 不存在于冻结卷面")
+            rows = rows_by_part[pkey]
+            expected = [r["point_id"] for r in rows]
         touched_flag = False
-        if "answer_text" in item:
-            text = as_text(item["answer_text"], f"{where}.answer_text")
-            scan_math_warnings(text, f"{where}.answer_text", warnings)
-            for r in rows:
-                r["answer_text"] = text
-            touched_flag = True
-        if "answer_refs" in item:
-            refs = process_refs(paths, item["answer_refs"], f"{where}.answer_refs")
-            for r in rows:
-                r["answer_refs"] = refs
-            touched_flag = True
-        if "analysis_md" in item:
-            text = as_text(item["analysis_md"], f"{where}.analysis_md")
-            scan_math_warnings(text, f"{where}.analysis_md", warnings)
-            for r in rows:
-                r["analysis_md"] = text
-            touched_flag = True
+        if is_first:
+            answer_text = as_text(item.get("answer_text", ""), f"{where}.answer_text")
+            scan_math_warnings(answer_text, f"{where}.answer_text", warnings)
+            refs = process_refs(paths, item.get("answer_refs", []), f"{where}.answer_refs", created)
+            analysis_md = as_text(item.get("analysis_md", ""), f"{where}.analysis_md")
+            scan_math_warnings(analysis_md, f"{where}.analysis_md", warnings)
+        else:
+            shared = {}
+            for field in ("answer_text", "analysis_md"):
+                if field in item:
+                    shared[field] = as_text(item[field], f"{where}.{field}")
+                    scan_math_warnings(shared[field], f"{where}.{field}", warnings)
+            if "answer_refs" in item:
+                shared["answer_refs"] = process_refs(paths, item["answer_refs"], f"{where}.answer_refs", created)
+            if shared:
+                for r in rows:
+                    r.update(shared)
+                touched_flag = True
         if "correction" in item:
             corr = parse_correction(item["correction"], f"{where}.correction", parts[pkey].get("correction"))
             for k in ("answer", "rubric", "erratum"):
@@ -1430,7 +1392,6 @@ def regrade(conn, paths, row, paper, parts_in, warnings):
             touched_flag = True
         if "results" in item and "result" in item:
             raise ValueError(f"{where} 不能同时提供 result 与 results")
-        entries = []
         if "results" in item:
             if any(k in item for k in ("causes", "point_id", "is_main", "is_objective")):
                 raise ValueError(f"{where} 使用 results 数组时不要在 part 层写 causes/point_id/is_main/is_objective")
@@ -1438,62 +1399,108 @@ def regrade(conn, paths, row, paper, parts_in, warnings):
             if not isinstance(raw_results, list) or not raw_results:
                 raise ValueError(f"{where}.results 必须为非空数组")
             entries = raw_results
-        elif "result" in item or "causes" in item or any(k in item for k in ("is_main", "is_objective")):
-            if len(existing_points) != 1:
-                raise ValueError(f"{where} 小问 {pkey} 关联 {len(existing_points)} 个考点，须用 results 数组")
-            if "point_id" in item and parse_id(item["point_id"], f"{where}.point_id") != existing_points[0]:
-                raise ValueError(f"{where}.point_id 与小问 {pkey} 唯一考点 p{existing_points[0]} 不符")
-            entry = {}
-            for k in ("result", "causes", "is_main", "is_objective"):
-                if k in item:
-                    entry[k] = item[k]
-            entries = [entry]
-        elif "point_id" in item:
-            raise ValueError(f"{where} 未提供 result/results，无法应用 point_id")
+        else:
+            single_keys = ("result", "causes", "is_main", "is_objective")
+            if is_first:
+                if "result" not in item:
+                    raise ValueError(f"{where} 首次批改缺少 result 或 results（须覆盖小问 {pkey} 全部考点：{expected}）")
+                entries = [{"result": item["result"]}]
+                entries[0].update({k: item[k] for k in single_keys[1:] if k in item})
+            elif any(k in item for k in single_keys):
+                entries = [{k: item[k] for k in single_keys if k in item}]
+            elif "point_id" in item:
+                raise ValueError(f"{where} 未提供 result/results，无法应用 point_id")
+            else:
+                entries = []
+            if entries:
+                if len(expected) != 1:
+                    raise ValueError(f"{where} 小问 {pkey} 关联 {len(expected)} 个考点，"
+                                     f"须用 results 数组{'逐一判定' if is_first else ''}")
+                if "point_id" in item and parse_id(item["point_id"], f"{where}.point_id") != expected[0]:
+                    raise ValueError(f"{where}.point_id 与小问 {pkey} 唯一考点 p{expected[0]} 不符")
+                entries[0]["point_id"] = expected[0]
         seen_pts = set()
         for k, raw in enumerate(entries):
             ew = f"{where}.results[{k}]" if "results" in item else where
             reject_unknown(raw, RESULT_ENTRY_KEYS, ew)
-            pid = _resolve_entry_point(raw, pkey, existing_points, ew)
+            pid = _resolve_entry_point(raw, pkey, expected, ew)
             if pid in seen_pts:
-                raise ValueError(f"{ew} 考点 p{pid} 重复提交")
+                raise ValueError(f"{ew} 考点 p{pid} {'重复判定' if is_first else '重复提交'}")
             seen_pts.add(pid)
-            if not any(key in raw for key in ("result", "causes", "is_main", "is_objective")):
-                raise ValueError(f"{ew} 未提供任何判定变更字段")
-            target = next(r for r in rows if r["point_id"] == pid)
-            if "is_main" in raw:
-                want = as_bool(raw["is_main"], f"{ew}.is_main")
-                if want and not target["is_main"]:
-                    raise ValueError(f"{ew}.is_main：辅测考点 p{pid} 严禁升为主测（仅允许主降辅）")
-                if not want and target["is_main"]:
-                    target["is_main"] = 0
-            if "is_objective" in raw:
-                want = as_bool(raw["is_objective"], f"{ew}.is_objective")
-                if int(want) != target["is_objective"]:
-                    raise ValueError(f"{ew}.is_objective 只读，严格继承冻结卷面")
-            old_result = target["result"]
-            if "result" in raw:
-                new_result = as_choice(raw["result"], RESULTS, f"{ew}.result")
-                if new_result != old_result and "causes" not in raw:
-                    raise ValueError(f"{ew}：改判 result（{old_result}→{new_result}）必须显式提供新 causes（清空时传 []）")
-                target["result"] = new_result
-            if "causes" in raw:
-                target["causes"] = parse_causes(raw["causes"], f"{ew}.causes")
+            if is_first:
+                if "result" not in raw:
+                    raise ValueError(f"{ew}.result 必填")
+                result = as_choice(raw["result"], RESULTS, f"{ew}.result")
+                causes = parse_causes(raw.get("causes", []), f"{ew}.causes")
+                paper_pt = next(pt for pt in parts[pkey]["points"] if pt["point_id"] == pid)
+                is_main = 1 if paper_pt["is_main"] else 0
+                is_objective = 1 if paper_pt["is_objective"] else 0
+                if "is_main" in raw:
+                    is_main = _change_is_main(as_bool(raw["is_main"], f"{ew}.is_main"), is_main, pid, ew)
+                if "is_objective" in raw:
+                    want = as_bool(raw["is_objective"], f"{ew}.is_objective")
+                    if int(want) != is_objective:
+                        raise ValueError(f"{ew}.is_objective 只读，严格继承卷面（{is_objective}）")
+                rows.append({"point_id": pid, "is_main": is_main, "is_objective": is_objective,
+                             "answer_text": answer_text, "answer_refs": refs, "result": result,
+                             "causes": causes, "analysis_md": analysis_md})
+            else:
+                if not any(key in raw for key in ("result", "causes", "is_main", "is_objective")):
+                    raise ValueError(f"{ew} 未提供任何判定变更字段")
+                target = next(r for r in rows if r["point_id"] == pid)
+                if "is_main" in raw:
+                    target["is_main"] = _change_is_main(as_bool(raw["is_main"], f"{ew}.is_main"),
+                                                        target["is_main"], pid, ew)
+                if "is_objective" in raw:
+                    want = as_bool(raw["is_objective"], f"{ew}.is_objective")
+                    if int(want) != target["is_objective"]:
+                        raise ValueError(f"{ew}.is_objective 只读，严格继承冻结卷面")
+                old_result = target["result"]
+                if "result" in raw:
+                    new_result = as_choice(raw["result"], RESULTS, f"{ew}.result")
+                    if new_result != old_result and "causes" not in raw:
+                        raise ValueError(f"{ew}：改判 result（{old_result}→{new_result}）必须显式提供新 causes（清空时传 []）")
+                    target["result"] = new_result
+                if "causes" in raw:
+                    target["causes"] = parse_causes(raw["causes"], f"{ew}.causes")
             touched_flag = True
-        if not touched_flag:
-            raise ValueError(f"{where} 小问 {pkey} 未提供任何更新字段")
-        touched += 1
+        if is_first:
+            missing = [p for p in expected if p not in seen_pts]
+            if missing:
+                raise ValueError(f"{where}.part 小问 {pkey} 漏评考点：{', '.join('p' + str(m) for m in missing)}")
+            rows_by_part[pkey] = rows
+        else:
+            if not touched_flag:
+                raise ValueError(f"{where} 小问 {pkey} 未提供任何更新字段")
+            touched += 1
+    if is_first:
+        missing_parts = [k for k in parts if k not in seen_parts]
+        if missing_parts:
+            exp = [f"{k}->p{p['point_id']}" for k in missing_parts for p in parts[k]["points"]]
+            raise ValueError(f"首次批改漏评：小问 {', '.join(missing_parts)}（预期键：{', '.join(exp)}）")
     validate_round_state(paper, rows_by_part)
+    now = now_utc()
     with conn:
-        for pkey, rows in rows_by_part.items():
-            for r in rows:
-                conn.execute(
-                    "UPDATE grades SET is_main=?, answer_text=?, answer_refs_json=?, result=?, causes_json=?, "
-                    "analysis_md=? WHERE round_id=? AND part_key=? AND point_id=?",
-                    (r["is_main"], r["answer_text"], json.dumps(r["answer_refs"], ensure_ascii=False), r["result"],
-                     json.dumps(r["causes"], ensure_ascii=False), r["analysis_md"], rid, pkey, r["point_id"]))
+        if is_first:
+            for pkey, rows in rows_by_part.items():
+                for r in rows:
+                    conn.execute(
+                        "INSERT INTO grades(round_id, part_key, point_id, is_main, is_objective, answer_text, "
+                        "answer_refs_json, result, causes_json, analysis_md) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (rid, pkey, r["point_id"], r["is_main"], r["is_objective"], r["answer_text"],
+                         json.dumps(r["answer_refs"], ensure_ascii=False), r["result"],
+                         json.dumps(r["causes"], ensure_ascii=False), r["analysis_md"]))
+            conn.execute("UPDATE rounds SET state = '已批改', graded_at = ? WHERE id = ? AND state = '待批改'", (now, rid))
+        else:
+            for pkey, rows in rows_by_part.items():
+                for r in rows:
+                    conn.execute(
+                        "UPDATE grades SET is_main=?, answer_text=?, answer_refs_json=?, result=?, causes_json=?, "
+                        "analysis_md=? WHERE round_id=? AND part_key=? AND point_id=?",
+                        (r["is_main"], r["answer_text"], json.dumps(r["answer_refs"], ensure_ascii=False), r["result"],
+                         json.dumps(r["causes"], ensure_ascii=False), r["analysis_md"], rid, pkey, r["point_id"]))
         conn.execute("UPDATE rounds SET paper_json = ? WHERE id = ?", (json.dumps(paper, ensure_ascii=False), rid))
-    return touched
+    return len(rows_by_part) if is_first else touched
 
 
 def cmd_round_grade(args):
@@ -1503,37 +1510,36 @@ def cmd_round_grade(args):
     parts_in = payload.get("parts")
     if not isinstance(parts_in, list) or not parts_in:
         raise ValueError("round grade 输入 parts 必须为非空数组")
-    conn, paths = open_db(args.dir)
-    row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
-    if row is None:
-        raise ValueError(f"轮次 r{rid} 不存在")
-    if row["state"] == "草稿":
-        raise ValueError(f"轮次 r{rid} 为草稿，拒绝批改；请先执行 round publish")
-    paper = json.loads(row["paper_json"])
-    warnings = []
-    first = row["state"] == "待批改"
-    graded_parts = first_grade(conn, paths, row, paper, parts_in, warnings) if first \
-        else regrade(conn, paths, row, paper, parts_in, warnings)
-    action = f"round grade r{rid}"
-    try:
-        view_path = paths["views"] / f"r{rid}.html"
-        write_page(view_path, render_round_html(conn, paths, rid))
-    except (OSError, ValueError) as exc:
-        raise _page_failure(action, paths["views"] / f"r{rid}.html", exc)
-    root_updated = False
-    root = pick_root_round(conn)
-    if root is not None and root["id"] == rid:
-        refresh_root(conn, paths, action)
-        root_updated = True
+    warnings, created = [], []
+    with db_session(args.dir) as (conn, paths):
+        row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
+        if row is None:
+            raise ValueError(f"轮次 r{rid} 不存在")
+        if row["state"] == "草稿":
+            raise ValueError(f"轮次 r{rid} 为草稿，拒绝批改；请先执行 round publish")
+        paper = json.loads(row["paper_json"])
+        try:
+            graded_parts = submit_grade(conn, paths, row, paper, parts_in, warnings, created)
+        except BaseException:
+            _cleanup_assets(created)
+            raise
+        action = f"round grade r{rid}"
+        try:
+            write_page(paths["views"] / f"r{rid}.html", render_round_html(conn, paths, rid))
+        except (OSError, ValueError) as exc:
+            raise _page_failure(action, paths["views"] / f"r{rid}.html", exc)
+        root_updated = False
+        root = pick_root_round(conn)
+        if root is not None and root["id"] == rid:
+            refresh_root(conn, paths, action)
+            root_updated = True
     print(json.dumps({"round_id": rid, "state": "已批改", "graded_parts": graded_parts,
                       "view_page": f"_agent/prep/views/r{rid}.html", "root_updated": root_updated,
                       "warnings": warnings}, ensure_ascii=False))
     return 0
 
 
-# ---------------------------------------------------------------------------
-# 富文本词法解析与 HTML 渲染
-# ---------------------------------------------------------------------------
+# -------------------- 富文本词法解析与 HTML 渲染 --------------------
 def esc(text):
     return html.escape("" if text is None else str(text), quote=True)
 
@@ -1737,9 +1743,6 @@ def rich_fold_answer(text):
     return head + "<details><summary>完整推导</summary>" + tail + "</details>"
 
 
-MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
-
-
 def asset_data_uri(paths, filename):
     if Path(filename).name != filename:
         raise ValueError(f"非法附件文件名：{filename}")
@@ -1753,7 +1756,11 @@ def asset_data_uri(paths, filename):
 
 
 def figure_button(paths, filename, alt):
-    return f'<button class="figure" type="button"><img src="{asset_data_uri(paths, filename)}" alt="{esc(alt)}"></button>'
+    try:
+        uri = asset_data_uri(paths, filename)
+    except ValueError:
+        return f'<p class="erratum">附件缺失：{esc(filename)}（{esc(alt)}）</p>'
+    return f'<button class="figure" type="button"><img src="{uri}" alt="{esc(alt)}"></button>'
 
 
 def fmt_time(ts):
@@ -1780,10 +1787,8 @@ def fill_template(title, heading, time_text, mode, controls, nav, content):
     except OSError as exc:
         raise ValueError(f"无法读取页面模板或 KaTeX：{exc}")
     reps = {"@@title@@": esc(title), "@@heading@@": esc(heading), "@@time@@": esc(time_text), "@@mode@@": esc(mode),
-            "@@controls@@": controls, "@@nav@@": nav, "@@math@@": "<script>" + katex + "</script>"}
-    for key, val in reps.items():
-        tpl = tpl.replace(key, val)
-    return tpl.replace("@@content@@", content)
+            "@@controls@@": controls, "@@nav@@": nav, "@@math@@": "<script>" + katex + "</script>", "@@content@@": content}
+    return re.sub(r"@@(title|heading|time|mode|controls|nav|math|content)@@", lambda m: reps[m.group(0)], tpl)
 
 
 def write_page(path, text):
@@ -1794,7 +1799,7 @@ def write_page(path, text):
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         os.replace(tmp, str(path))
-    except OSError:
+    except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
@@ -1867,34 +1872,25 @@ def _render_round_articles(paths, pmap, paper, rows_by_part=None, sid_prefix="")
     return "".join(articles), "".join(nav)
 
 
-def render_paper_page(conn, paths, row):
+def render_round_page(conn, paths, row, review=False):
     course = course_dict(conn)
     paper = json.loads(row["paper_json"])
-    content, nav = _render_round_articles(paths, points_map(conn), paper, None)
+    rows_by_part = load_round_rows(conn, row["id"]) if review else None
+    content, nav = _render_round_articles(paths, points_map(conn), paper, rows_by_part)
+    mode = "评阅" if review else "试卷"
+    ts = row["graded_at"] or row["published_at"] if review else row["published_at"]
     return fill_template(f"{course['name']} · 第 {row['id']} 轮",
                          f"{course['name']}　第 {row['id']} 轮：{row['title']}",
-                         fmt_time(row["published_at"]), "试卷", "", nav, content)
-
-
-def render_review_page(conn, paths, row):
-    course = course_dict(conn)
-    paper = json.loads(row["paper_json"])
-    content, nav = _render_round_articles(paths, points_map(conn), paper, load_round_rows(conn, row["id"]))
-    return fill_template(f"{course['name']} · 第 {row['id']} 轮",
-                         f"{course['name']}　第 {row['id']} 轮：{row['title']}",
-                         fmt_time(row["graded_at"] or row["published_at"]), "评阅", controls_html("评阅"), nav, content)
+                         fmt_time(ts), mode, controls_html(mode), nav, content)
 
 
 def render_root_html(conn, paths):
     course = course_dict(conn)
     root = pick_root_round(conn)
     if root is None:
-        content = ('<div class="empty-state"><h2>暂无待开练内容</h2>'
-                   '<p>当前没有待批改或已批改的练习轮次。请准备并发布一轮练习，本页会自动刷新为试卷。</p></div>')
-        return fill_template(f"{course['name']} · 待开练", f"{course['name']}　待开练", "", "待开练", "", "", content)
-    if root["state"] == "待批改":
-        return render_paper_page(conn, paths, root)
-    return render_review_page(conn, paths, root)
+        return fill_template(f"{course['name']} · 待开练", f"{course['name']}　待开练", "", "待开练", "", "",
+                             EMPTY_ROOT_HTML)
+    return render_round_page(conn, paths, root, review=root["state"] != "待批改")
 
 
 def render_round_html(conn, paths, rid):
@@ -1903,91 +1899,78 @@ def render_round_html(conn, paths, rid):
         raise ValueError(f"轮次 r{rid} 不存在")
     if row["state"] == "草稿":
         raise ValueError(f"轮次 r{rid} 为草稿，无法生成页面")
-    if row["state"] == "待批改":
-        return render_paper_page(conn, paths, row)
-    return render_review_page(conn, paths, row)
+    return render_round_page(conn, paths, row, review=row["state"] != "待批改")
 
 
 def cmd_round_show(args):
-    conn, paths = open_db(args.dir)
-    if args.id is None:
-        if not args.html:
-            raise ValueError("round show 省略轮次 ID 时仅支持 --html（按当前库重建根页）")
-        try:
-            write_page(paths["root_page"], render_root_html(conn, paths))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"重建根页 {paths['root_page']} 失败：{exc}")
-        root = pick_root_round(conn)
-        print(json.dumps({"root_page": "练习.html", "round_id": root["id"] if root is not None else None}, ensure_ascii=False))
-        return 0
-    rid = parse_id(args.id, "轮次 ID")
-    row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
-    if row is None:
-        raise ValueError(f"轮次 r{rid} 不存在")
-    if args.html:
-        if row["state"] == "草稿":
-            raise ValueError(f"轮次 r{rid} 为草稿，拒绝重建页面（草稿无页面）")
-        if row["state"] == "待批改":
-            try:
-                write_page(paths["root_page"], render_root_html(conn, paths))
-            except (OSError, ValueError) as exc:
-                raise ValueError(f"重建无答案根页 {paths['root_page']} 失败：{exc}")
-            print(json.dumps({"root_page": "练习.html", "round_id": rid}, ensure_ascii=False))
+    with db_session(args.dir) as (conn, paths):
+        if args.id is None:
+            if not args.html:
+                raise ValueError("round show 省略轮次 ID 时仅支持 --html（按当前库重建根页）")
+            _write_or_raise(paths["root_page"], render_root_html(conn, paths), "重建根页")
+            root = pick_root_round(conn)
+            print(json.dumps({"root_page": "练习.html", "round_id": root["id"] if root is not None else None},
+                             ensure_ascii=False))
             return 0
-        try:
-            write_page(paths["views"] / f"r{rid}.html", render_round_html(conn, paths, rid))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"重建历史页 {paths['views'] / f'r{rid}.html'} 失败：{exc}")
-        root = pick_root_round(conn)
-        root_updated = False
-        if root is not None and root["id"] == rid:
-            try:
-                write_page(paths["root_page"], render_root_html(conn, paths))
-            except (OSError, ValueError) as exc:
-                raise ValueError(f"重建根页 {paths['root_page']} 失败：{exc}")
-            root_updated = True
-        print(json.dumps({"round_id": rid, "view_page": f"_agent/prep/views/r{rid}.html",
-                          "root_updated": root_updated}, ensure_ascii=False))
+        rid = parse_id(args.id, "轮次 ID")
+        row = conn.execute("SELECT * FROM rounds WHERE id = ?", (rid,)).fetchone()
+        if row is None:
+            raise ValueError(f"轮次 r{rid} 不存在")
+        if args.html:
+            if row["state"] == "草稿":
+                raise ValueError(f"轮次 r{rid} 为草稿，拒绝重建页面（草稿无页面）")
+            if row["state"] == "待批改":
+                _write_or_raise(paths["root_page"], render_root_html(conn, paths), "重建无答案根页")
+                print(json.dumps({"root_page": "练习.html", "round_id": rid}, ensure_ascii=False))
+                return 0
+            view_path = paths["views"] / f"r{rid}.html"
+            _write_or_raise(view_path, render_round_html(conn, paths, rid), "重建历史页")
+            root = pick_root_round(conn)
+            root_updated = False
+            if root is not None and root["id"] == rid:
+                _write_or_raise(paths["root_page"], render_root_html(conn, paths), "重建根页")
+                root_updated = True
+            print(json.dumps({"round_id": rid, "view_page": f"_agent/prep/views/r{rid}.html",
+                              "root_updated": root_updated}, ensure_ascii=False))
+            return 0
+        paper = json.loads(row["paper_json"])
+        pmap = points_map(conn)
+        questions_out = []
+        for q in paper.get("questions", []):
+            parts_out = []
+            for part in q.get("parts", []):
+                corr = part.get("correction")
+                orig_a, orig_r = part.get("answer", ""), part.get("rubric", "")
+                eff_a = corr.get("answer", orig_a) if corr else orig_a
+                eff_r = corr.get("rubric", orig_r) if corr else orig_r
+                parts_out.append({
+                    "key": part["key"], "prompt": part.get("prompt", ""), "points": part.get("points", []),
+                    "answer": eff_a, "rubric": eff_r, "effective_answer": eff_a, "effective_rubric": eff_r,
+                    "original_answer": orig_a, "original_rubric": orig_r, "correction": corr,
+                })
+            questions_out.append({"key": q.get("key", ""), "title": q.get("title", ""), "stem": q.get("stem", ""),
+                                  "images": q.get("images", []), "parts": parts_out})
+        existing = []
+        if row["state"] == "已批改":
+            for r in conn.execute("SELECT * FROM grades WHERE round_id = ? ORDER BY part_key, point_id", (rid,)):
+                existing.append({"round_id": r["round_id"], "part_key": r["part_key"], "point_id": r["point_id"],
+                                 "is_main": r["is_main"], "is_objective": r["is_objective"],
+                                 "answer_text": r["answer_text"], "answer_refs": json.loads(r["answer_refs_json"]),
+                                 "result": r["result"], "causes": json.loads(r["causes_json"]),
+                                 "analysis_md": r["analysis_md"]})
+        used_pids = sorted({pt["point_id"] for q in paper.get("questions", []) for p in q["parts"] for pt in p["points"]})
+        key_list = [f"{p['key']}:p{pt['point_id']}" for q in paper.get("questions", []) for p in q["parts"]
+                    for pt in p["points"]]
+        reminder = (f"预期判分键：{', '.join(key_list)}。"
+                    "首次批改须精确覆盖全部预期键；已批改局部改判仅更新既有键（禁补插），改 result 必须显式提供新 causes。")
+        out = {"round": round_view(row), "questions": questions_out,
+               "points_criteria": {str(pid): pmap[pid]["criteria"] for pid in used_pids},
+               "existing_grades": existing, "reminder": reminder}
+        print(json.dumps(out, ensure_ascii=False))
         return 0
-    paper = json.loads(row["paper_json"])
-    pmap = points_map(conn)
-    questions_out = []
-    for q in paper.get("questions", []):
-        parts_out = []
-        for part in q.get("parts", []):
-            corr = part.get("correction")
-            orig_a, orig_r = part.get("answer", ""), part.get("rubric", "")
-            eff_a = corr.get("answer", orig_a) if corr else orig_a
-            eff_r = corr.get("rubric", orig_r) if corr else orig_r
-            parts_out.append({
-                "key": part["key"], "prompt": part.get("prompt", ""), "points": part.get("points", []),
-                "answer": eff_a, "rubric": eff_r, "effective_answer": eff_a, "effective_rubric": eff_r,
-                "original_answer": orig_a, "original_rubric": orig_r, "correction": corr,
-            })
-        questions_out.append({"key": q.get("key", ""), "title": q.get("title", ""), "stem": q.get("stem", ""),
-                              "images": q.get("images", []), "parts": parts_out})
-    existing = []
-    if row["state"] == "已批改":
-        for r in conn.execute("SELECT * FROM grades WHERE round_id = ? ORDER BY part_key, point_id", (rid,)):
-            existing.append({"round_id": r["round_id"], "part_key": r["part_key"], "point_id": r["point_id"],
-                             "is_main": r["is_main"], "is_objective": r["is_objective"],
-                             "answer_text": r["answer_text"], "answer_refs": json.loads(r["answer_refs_json"]),
-                             "result": r["result"], "causes": json.loads(r["causes_json"]),
-                             "analysis_md": r["analysis_md"]})
-    used_pids = sorted({pt["point_id"] for q in paper.get("questions", []) for p in q["parts"] for pt in p["points"]})
-    key_list = [f"{p['key']}:p{pt['point_id']}" for q in paper.get("questions", []) for p in q["parts"] for pt in p["points"]]
-    reminder = (f"预期判分键：{', '.join(key_list)}。"
-                "首次批改须精确覆盖全部预期键；已批改局部改判仅更新既有键（禁补插），改 result 必须显式提供新 causes。")
-    out = {"round": round_view(row), "questions": questions_out,
-           "points_criteria": {str(pid): pmap[pid]["criteria"] for pid in used_pids},
-           "existing_grades": existing, "reminder": reminder}
-    print(json.dumps(out, ensure_ascii=False))
-    return 0
 
 
-# ---------------------------------------------------------------------------
-# 进度状态与导出
-# ---------------------------------------------------------------------------
+# -------------------- 进度状态与导出 --------------------
 def cmd_status(args):
     paths = prep_paths(args.dir)
     if not paths["db"].is_file():
@@ -2010,19 +1993,17 @@ def cmd_status(args):
     total = len(active_pts)
     passed = sum(1 for _, d in active_pts if d["state"] == "已过")
     by_weight = {str(w): {"passed": 0, "total": 0} for w in (3, 2, 1)}
-    by_ch, chapter_order = {}, []
+    by_ch = {}
     for pd, d in active_pts:
         w = by_weight[str(pd["weight"])]
         w["total"] += 1
-        by_ch.setdefault(pd["chapter"], {"chapter": pd["chapter"], "passed": 0, "total": 0})
-        if pd["chapter"] not in chapter_order:
-            chapter_order.append(pd["chapter"])
-        by_ch[pd["chapter"]]["total"] += 1
+        entry = by_ch.setdefault(pd["chapter"], {"chapter": pd["chapter"], "passed": 0, "total": 0})
+        entry["total"] += 1
         if d["state"] == "已过":
             w["passed"] += 1
-            by_ch[pd["chapter"]]["passed"] += 1
+            entry["passed"] += 1
     coverage = {"passed": passed, "total": total, "ratio": (passed / total) if total else None,
-                "by_weight": by_weight, "by_chapter": [by_ch[c] for c in chapter_order]}
+                "by_weight": by_weight, "by_chapter": list(by_ch.values())}
     buckets = {"retest": [], "preliminary": [], "untested": [], "passed_with_slip": []}
     passed_points = []
     for pd, d in active_pts:
@@ -2272,9 +2253,7 @@ def cmd_export(args):
     return output_text(text, args.out, paths)
 
 
-# ---------------------------------------------------------------------------
-# guide 内置可端到端串行样例（通用工科/理科：斜面受力与匀变速运动）
-# ---------------------------------------------------------------------------
+# -------------------- guide 内置可端到端串行样例（通用工科/理科：斜面受力与匀变速运动） --------------------
 GUIDE_POINTS = [
     {"chapter": "第1章 力学基础", "code": "1.1", "name": "受力分析与牛顿第二定律",
      "criteria": "给定质点受力条件，能正确隔离受力并列出牛顿第二定律方程求解加速度",
@@ -2320,55 +2299,138 @@ GUIDE_REGRADE = {
         "analysis_md": "复核原答后确认公式代入正确、仅最终数值计算笔误，改判粗心（计算）。",
     }],
 }
+GUIDE_COURSE_SET = {
+    "name": "通用力学与运动学复习",
+    "exam_date": "2026-12-30",
+    "exam_notes": "闭卷笔试，覆盖受力分析、牛顿运动定律与匀变速直线运动。",
+    "plan_md": "第1周：受力分析与牛顿第二定律；第2周：匀变速直线运动与综合题。",
+    "preferences": ["每次练习 3 个小问", "先讲评错因再出下一轮"],
+}
+GUIDE_CLUE_ADD = [
+    {"content": "斜面摩擦系数是否纳入本次考试范围待确认", "chapter": "第1章 力学基础",
+     "point_id": 1, "source": "课堂板书"},
+]
+GUIDE_CLUE_RESOLVE = [
+    {"id": 1, "resolution": "已对照考纲确认：本次仅考光滑斜面，摩擦力不计。"},
+]
+GUIDE_POINT_UPDATE = [
+    {"id": 2, "weight": 3,
+     "criteria": "给定初速度、加速度与位移条件，能独立选用运动学公式求出时间与速度，并说明公式适用条件。"},
+]
+GUIDE_POINT_SPLIT = [
+    {"name": "匀变速直线运动基本公式", "criteria": "给定初速度、加速度与时间，能求出末速度与位移。"},
+    {"name": "位移与速度关系推理", "criteria": "给定初速度、加速度与位移，能求出时间与末速度。"},
+]
+GUIDE_ROUND_UPDATE = {"title": "第 1 轮：斜面受力与匀变速运动（修订版）"}
+
 GUIDE_COMMANDS = {
     "init": ["init --name <课程名> [--exam-date YYYY-MM-DD]", "course show [--json]",
              "course set [--file <path> | --stdin]", "point import [--file <path> | --stdin]",
              "point list [--chapter <c>] [--state <未测|待复测|初步过|已过>] [--ids 1,2] [--detail] [--json]",
              "point update [--file <path> | --stdin]", "point split <id> [--file <path> | --stdin]",
-             "point delete <id>", "clue add|list|resolve ...", "status [--chapter <c>] [--json]"],
+             "point delete <id>", "clue add [--file <path> | --stdin]", "clue list [--all] [--json]",
+             "clue resolve [--file <path> | --stdin]", "status [--chapter <c>] [--json]"],
     "practice": ["round draft [--file <path> | --stdin]", "round update <id> [--file <path> | --stdin]",
-                 "round publish <id>", "round list [--json]", "round show [<id>] [--for-grade] [--html] [--json]",
-                 "round delete <id>"],
+                 "round publish <id>", "round list [--json]", "round show <id> [--for-grade] [--json]",
+                 "round show [<id>] --html", "round delete <id>"],
     "grade": ["round grade <id> [--file <path> | --stdin]", "round show <id> [--for-grade] [--json]",
               "round show --html", "round show <id> --html", "status [--chapter <c>] [--json]",
               "export points [--out <path>]", "export plan [--out <path>]",
               "export feedback --round <id> [--out <path>]", "export mistakes [--all] [--html | --out <path>]"],
 }
+GUIDE_FIELDS = {
+    "init": {
+        "course set": (["name", "exam_date", "exam_notes", "plan_md", "preferences"], [],
+                       "仅更新显式字段；exam_date 为 YYYY-MM-DD 或 null；preferences 为短句字符串数组，≤8 条、单条 ≤60 字，整组替换"),
+        "point import": (["chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source"],
+                         ["chapter", "name"], "scope 默认 考内；weight 默认 2；code/criteria/scope_note/source 默认空串"),
+        "point update": (["id", "chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source", "status"],
+                         ["id"], "仅更新显式字段；scope/weight 同 point import；status 仅可写 有效/已停用（已拆分只由 split 写入）"),
+        "point split": (["chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source"],
+                        ["name（数组至少 2 个子点）"], "chapter/scope/weight 省略时继承源点；code/criteria/scope_note/source 默认空串"),
+        "clue add": (["content", "chapter", "point_id", "source"], ["content"],
+                     "chapter/source 默认空串；point_id 可省略或 null"),
+        "clue resolve": (["id", "resolution"], ["id", "resolution"], "无（resolution 必填非空）"),
+    },
+    "practice": {
+        "round draft": (["title", "questions[].key/title/stem/images",
+                         "questions[].parts[].key/prompt/points/answer/rubric",
+                         "questions[].parts[].points[].point_id/is_main/is_objective"],
+                        ["title", "questions", "questions[].key", "questions[].parts[].key",
+                         "questions[].parts[].prompt", "questions[].parts[].points[].point_id"],
+                        "is_main 默认 true；is_objective 默认 false；title/stem/answer/rubric 默认空串；images 支持 .png/.jpg/.jpeg/.webp/.gif，复制到 _agent/prep/assets/"),
+        "round update": (["title", "questions"], [],
+                         "至少提供 title 或 questions 之一；仅草稿可改，questions 为整组替换并重新校验"),
+    },
+    "grade": {
+        "round grade 首次": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
+                              "causes", "correction", "point_id", "is_main", "is_objective"],
+                             ["parts[].part 全量覆盖全部小问与考点", "result（单考点）或 results[]（多考点）", "correction.erratum"],
+                             "causes 默认 []；answer_text/analysis_md 默认空串；answer_refs 为字符串或数组；is_main 省略继承卷面（默认 true），显式仅允许主降辅 true→false；is_objective 只读继承卷面（默认 false）；correction 可选 answer/rubric，erratum 必填"),
+        "round grade 改判": (["parts[].part", "answer_text", "answer_refs", "analysis_md", "results[]", "result",
+                              "causes", "correction", "point_id", "is_main", "is_objective"],
+                             ["parts[].part（仅既有键，禁补插）", "改 result 时显式提供新 causes；correction.erratum"],
+                             "仅更新显式字段；is_main 仅允许单向主降辅 true→false，禁止辅升主；is_objective 只读继承冻结卷面；correction 必填 erratum"),
+    },
+}
 GUIDE_EXAMPLES = {
-    "init": {"point_import": GUIDE_POINTS},
-    "practice": {"round_draft": GUIDE_DRAFT},
+    "init": {"point_import": GUIDE_POINTS, "course_set": GUIDE_COURSE_SET, "clue_add": GUIDE_CLUE_ADD,
+             "clue_resolve": GUIDE_CLUE_RESOLVE, "point_update": GUIDE_POINT_UPDATE, "point_split": GUIDE_POINT_SPLIT},
+    "practice": {"round_draft": GUIDE_DRAFT, "round_update": GUIDE_ROUND_UPDATE},
     "grade": {"round_grade": GUIDE_GRADE, "round_grade_regrade": GUIDE_REGRADE},
 }
+GUIDE_PHASES = ("init", "practice", "grade")
 
 
 def cmd_guide(args):
     phase = args.phase or "all"
     if args.phase:
         commands = list(GUIDE_COMMANDS[args.phase])
+        fields = GUIDE_FIELDS[args.phase]
         examples = dict(GUIDE_EXAMPLES[args.phase])
     else:
-        commands = GUIDE_COMMANDS["init"] + GUIDE_COMMANDS["practice"] + GUIDE_COMMANDS["grade"]
-        examples = {"point_import": GUIDE_POINTS, "round_draft": GUIDE_DRAFT,
-                    "round_grade": GUIDE_GRADE, "round_grade_regrade": GUIDE_REGRADE}
+        commands = [c for ph in GUIDE_PHASES for c in GUIDE_COMMANDS[ph]]
+        fields = {name: spec for ph in GUIDE_PHASES for name, spec in GUIDE_FIELDS[ph].items()}
+        examples = {k: v for ph in GUIDE_PHASES for k, v in GUIDE_EXAMPLES[ph].items()}
     if args.json:
-        print(json.dumps({"phase": phase, "commands": commands, "examples": examples}, ensure_ascii=False))
+        print(json.dumps({"phase": phase, "commands": commands, "fields": fields, "examples": examples},
+                         ensure_ascii=False))
         return 0
     print(f"== exam-prep v0.3 guide（{phase}）==")
     print("合法命令：")
     for c in commands:
         print("  prep " + c)
+    print("\n字段白名单与缺省规则：")
+    for name, (whitelist, required, defaults) in fields.items():
+        print(f"  [{name}]")
+        print("    字段：" + ", ".join(whitelist))
+        if required:
+            print("    必填：" + "；".join(required))
+        print("    缺省/规则：" + defaults)
     print("\n可串行样例（--json 可直接取出 examples；以下 JSON 可直接喂给对应命令）：")
     print(json.dumps(examples, ensure_ascii=False, indent=2))
     return 0
 
 
-# ---------------------------------------------------------------------------
-# CLI 入口
-# ---------------------------------------------------------------------------
+# -------------------- CLI 入口 --------------------
+BOOL = {"action": "store_true"}
+
+
 def add_io(p):
     g = p.add_mutually_exclusive_group(required=False)
     g.add_argument("--file")
     g.add_argument("--stdin", action="store_true")
+
+
+def _leaf(parent, sp_name, func, pos=(), io=False, **opts):
+    sp = parent.add_parser(sp_name)
+    for pname, kw in pos:
+        sp.add_argument(pname, **kw)
+    if io:
+        add_io(sp)
+    for opt, kw in opts.items():
+        sp.add_argument("--" + opt.replace("_", "-"), **kw)
+    sp.set_defaults(func=func)
 
 
 def build_parser():
@@ -2376,128 +2438,60 @@ def build_parser():
     parser.add_argument("--dir", default=".", help="课程目录（默认当前目录）")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("guide")
-    p.add_argument("phase", nargs="?", choices=("init", "practice", "grade"))
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(func=cmd_guide)
+    _leaf(sub, "guide", cmd_guide,
+          pos=(("phase", {"nargs": "?", "choices": GUIDE_PHASES}),), json=BOOL)
+    _leaf(sub, "init", init_course, name={"required": True}, exam_date={})
 
-    p = sub.add_parser("init")
-    p.add_argument("--name", required=True)
-    p.add_argument("--exam-date")
-    p.set_defaults(func=init_course)
+    course = sub.add_parser("course").add_subparsers(dest="course_cmd", required=True)
+    _leaf(course, "show", cmd_course_show, json=BOOL)
+    _leaf(course, "set", cmd_course_set, io=True)
 
-    p = sub.add_parser("course")
-    csub = p.add_subparsers(dest="course_cmd", required=True)
-    sp = csub.add_parser("show")
-    sp.add_argument("--json", action="store_true")
-    sp.set_defaults(func=cmd_course_show)
-    sp = csub.add_parser("set")
-    add_io(sp)
-    sp.set_defaults(func=cmd_course_set)
+    point = sub.add_parser("point").add_subparsers(dest="point_cmd", required=True)
+    _leaf(point, "import", cmd_point_import, io=True)
+    _leaf(point, "list", cmd_point_list, chapter={}, state={"choices": ("未测", "待复测", "初步过", "已过")},
+          ids={}, detail=BOOL, json=BOOL)
+    _leaf(point, "update", cmd_point_update, io=True)
+    _leaf(point, "split", cmd_point_split, pos=(("id", {}),), io=True)
+    _leaf(point, "delete", cmd_point_delete, pos=(("id", {}),))
 
-    p = sub.add_parser("point")
-    psub = p.add_subparsers(dest="point_cmd", required=True)
-    sp = psub.add_parser("import")
-    add_io(sp)
-    sp.set_defaults(func=cmd_point_import)
-    sp = psub.add_parser("list")
-    sp.add_argument("--chapter")
-    sp.add_argument("--state", choices=("未测", "待复测", "初步过", "已过"))
-    sp.add_argument("--ids")
-    sp.add_argument("--detail", action="store_true")
-    sp.add_argument("--json", action="store_true")
-    sp.set_defaults(func=cmd_point_list)
-    sp = psub.add_parser("update")
-    add_io(sp)
-    sp.set_defaults(func=cmd_point_update)
-    sp = psub.add_parser("split")
-    sp.add_argument("id")
-    add_io(sp)
-    sp.set_defaults(func=cmd_point_split)
-    sp = psub.add_parser("delete")
-    sp.add_argument("id")
-    sp.set_defaults(func=cmd_point_delete)
+    clue = sub.add_parser("clue").add_subparsers(dest="clue_cmd", required=True)
+    _leaf(clue, "add", cmd_clue_add, io=True)
+    _leaf(clue, "list", cmd_clue_list, all=BOOL, json=BOOL)
+    _leaf(clue, "resolve", cmd_clue_resolve, io=True)
 
-    p = sub.add_parser("clue")
-    psub = p.add_subparsers(dest="clue_cmd", required=True)
-    sp = psub.add_parser("add")
-    add_io(sp)
-    sp.set_defaults(func=cmd_clue_add)
-    sp = psub.add_parser("list")
-    sp.add_argument("--all", action="store_true")
-    sp.add_argument("--json", action="store_true")
-    sp.set_defaults(func=cmd_clue_list)
-    sp = psub.add_parser("resolve")
-    add_io(sp)
-    sp.set_defaults(func=cmd_clue_resolve)
+    rnd = sub.add_parser("round").add_subparsers(dest="round_cmd", required=True)
+    _leaf(rnd, "draft", cmd_round_draft, io=True)
+    _leaf(rnd, "update", cmd_round_update, pos=(("id", {}),), io=True)
+    _leaf(rnd, "publish", cmd_round_publish, pos=(("id", {}),))
+    _leaf(rnd, "grade", cmd_round_grade, pos=(("id", {}),), io=True)
+    _leaf(rnd, "show", cmd_round_show, pos=(("id", {"nargs": "?"}),), for_grade=BOOL, html=BOOL, json=BOOL)
+    _leaf(rnd, "list", cmd_round_list, json=BOOL)
+    _leaf(rnd, "delete", cmd_round_delete, pos=(("id", {}),))
 
-    p = sub.add_parser("round")
-    psub = p.add_subparsers(dest="round_cmd", required=True)
-    sp = psub.add_parser("draft")
-    add_io(sp)
-    sp.set_defaults(func=cmd_round_draft)
-    sp = psub.add_parser("update")
-    sp.add_argument("id")
-    add_io(sp)
-    sp.set_defaults(func=cmd_round_update)
-    sp = psub.add_parser("publish")
-    sp.add_argument("id")
-    sp.set_defaults(func=cmd_round_publish)
-    sp = psub.add_parser("grade")
-    sp.add_argument("id")
-    add_io(sp)
-    sp.set_defaults(func=cmd_round_grade)
-    sp = psub.add_parser("show")
-    sp.add_argument("id", nargs="?")
-    sp.add_argument("--for-grade", action="store_true")
-    sp.add_argument("--html", action="store_true")
-    sp.add_argument("--json", action="store_true")
-    sp.set_defaults(func=cmd_round_show)
-    sp = psub.add_parser("list")
-    sp.add_argument("--json", action="store_true")
-    sp.set_defaults(func=cmd_round_list)
-    sp = psub.add_parser("delete")
-    sp.add_argument("id")
-    sp.set_defaults(func=cmd_round_delete)
+    _leaf(sub, "status", cmd_status, chapter={}, json=BOOL)
 
-    p = sub.add_parser("status")
-    p.add_argument("--chapter")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(func=cmd_status)
-
-    p = sub.add_parser("export")
-    esub = p.add_subparsers(dest="export_kind", required=True)
-    sp = esub.add_parser("points")
-    sp.add_argument("--out")
-    sp.set_defaults(func=cmd_export)
-    sp = esub.add_parser("plan")
-    sp.add_argument("--out")
-    sp.set_defaults(func=cmd_export)
-    sp = esub.add_parser("feedback")
-    sp.add_argument("--round", required=True)
-    sp.add_argument("--out")
-    sp.set_defaults(func=cmd_export)
-    sp = esub.add_parser("mistakes")
-    sp.add_argument("--all", action="store_true")
-    sp.add_argument("--html", action="store_true")
-    sp.add_argument("--out")
-    sp.set_defaults(func=cmd_export)
+    export = sub.add_parser("export").add_subparsers(dest="export_kind", required=True)
+    _leaf(export, "points", cmd_export, out={})
+    _leaf(export, "plan", cmd_export, out={})
+    _leaf(export, "feedback", cmd_export, round={"required": True}, out={})
+    _leaf(export, "mistakes", cmd_export, all=BOOL, html=BOOL, out={})
     return parser
 
 
 def main(argv=None):
+    for stream, errors in ((sys.stdout, "strict"), (sys.stderr, "replace")):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors=errors)
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (ValueError, sqlite3.Error, OSError) as exc:
+    except (ValueError, OverflowError, sqlite3.Error, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
+    finally:
+        close_open_dbs()
 
 
 if __name__ == "__main__":
     sys.exit(main())
-
-
-
-
