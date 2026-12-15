@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import shutil
+from datetime import datetime, timedelta
 
 try:
     from .helpers import (
@@ -1725,3 +1726,143 @@ class HtmlTests(PrepTestCase):
                          "1/8 = 12.5% must display 13% (standard half-up rounding)")
         self.assertIn("已过 1 / 考内 8", pct_panel.visible_text())
         self.assertEqual(find_by_id(pct_dom, "overview-btn").find(cls="ov-ratio").text().strip(), "1/8")
+
+    # ------------------------------------------------------------------
+    # R27
+    # ------------------------------------------------------------------
+    def test_R27_portal_empty_state_and_exam_due_badge(self):
+        """R27: empty root is refresh-based (no auto-refresh); exam badge is 生成时距考 N 天 for future and 考试日 YYYY-MM-DD for today/expired."""
+        c = self.new_course("r27_empty", course_name="R27 空态课程", exam_date="2026-12-20")
+        raw = self.root_page(c).read_text(encoding="utf-8")
+        self.assertIn("还没有可查看的练习", raw)
+        self.assertIn("刷新或重新打开本页", raw)
+        self.assertNotIn("会自动刷新", raw)
+        dom = parse_html(raw)
+        empty = dom.find(cls="empty-state")
+        self.assertIsNotNone(empty, "empty root must render .empty-state")
+        self.assertIn("还没有可查看的练习", empty.visible_text())
+        self.assertIn("刷新或重新打开本页", empty.visible_text())
+        self.assertNotIn("会自动刷新", empty.visible_text())
+
+        today = datetime.now().astimezone().date()
+        cases = (
+            ("future", today + timedelta(days=5), "生成时距考 5 天"),
+            ("today", today, f"考试日 {today.strftime('%Y-%m-%d')}"),
+            ("past", today - timedelta(days=3),
+             f"考试日 {(today - timedelta(days=3)).strftime('%Y-%m-%d')}"),
+        )
+        for tag, target, expected in cases:
+            with self.subTest(exam=tag):
+                exam_date = target.strftime("%Y-%m-%d")
+                cc = self.new_course(f"r27_due_{tag}", course_name=f"R27 日期课程{tag}",
+                                     exam_date=exam_date)
+                craw = self.root_page(cc).read_text(encoding="utf-8")
+                cdom = parse_html(craw)
+                panel = find_by_id(cdom, "overview-panel")
+                self.assertIsNotNone(panel, f"{tag}: #overview-panel missing")
+                due = panel.find(cls="ov-due")
+                self.assertIsNotNone(due, f"{tag}: .ov-due badge missing")
+                self.assertEqual(due.text().strip(), expected)
+                self.assertEqual(due.attrs.get("title"), f"考试日期：{exam_date}")
+                self.assertNotIn("今日考试", craw)
+                self.assertNotIn("今日考试", panel.visible_text())
+
+    # ------------------------------------------------------------------
+    # R28
+    # ------------------------------------------------------------------
+    def test_R28_verdict_roles_empty_answer_copy_nav_and_lightbox(self):
+        """R28: review cards carry 主测/辅测 .v-role badges, 本问没有作答记录 / 本问未附标准答案 copy, no empty .rich div; nav title 题目导航; lightbox alt 原尺寸图片."""
+        c = self.new_course("r28", course_name="R28 评阅课程", exam_date="2026-12-20")
+        p_main, p_aux = self.add_points([
+            point_spec("R28 主考点", chapter="第1章", weight=2),
+            point_spec("R28 辅考点", chapter="第1章", weight=2),
+        ], course=c)
+        pure_src = write_bytes(self.tmp / "r28_src" / "pure_answer.png", unique_png_bytes(2801))
+        pure_bytes = pure_src.read_bytes()
+        payload = simple_paper("R28 评阅轮", [
+            part("q1.1", [pt_ref(p_main, main=True), pt_ref(p_aux, main=False)],
+                 prompt="R28 主辅小问", answer="STD_Q11", rubric="RUB_Q11"),
+            part("q1.2", [pt_ref(p_main, main=True)], prompt="R28 无作答小问",
+                 answer="STD_Q12", rubric="RUB_Q12"),
+            part("q1.3", [pt_ref(p_main, main=True)], prompt="R28 纯图小问",
+                 answer="STD_Q13", rubric="RUB_Q13"),
+            part("q1.4", [pt_ref(p_main, main=True)], prompt="R28 空标答小问",
+                 answer="", rubric="RUB_Q14"),
+        ])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        self.grade(rid, [
+            gpart("q1.1", [res(p_main, "全对"), res(p_aux, "有错", ["方法"])],
+                  answer_text="R28 作答一", analysis_md="R28 解析一"),
+            gpart("q1.2", [res(p_main, "未做")], answer_text="", answer_refs=[],
+                  analysis_md="R28 解析二"),
+            gpart("q1.3", [res(p_main, "全对")], answer_text="", answer_refs=[pure_src.as_posix()],
+                  analysis_md="R28 解析三"),
+            gpart("q1.4", [res(p_main, "全对")], answer_text="R28 作答四",
+                  analysis_md="R28 解析四"),
+        ], course=c)
+        for label, path in (("root", self.root_page(c)), ("view", self.view_page(rid, c))):
+            with self.subTest(page=label):
+                raw = path.read_text(encoding="utf-8")
+                dom = parse_html(raw)
+                s11 = find_part_section(dom, "q1.1")
+                roles = s11.find_all(cls="v-role")
+                self.assertEqual([r.text().strip() for r in roles], ["主测", "辅测"])
+                self.assertEqual([r.has_class("is-aux") for r in roles], [False, True])
+                self.assertEqual([r.classes() for r in roles], [["v-role"], ["v-role", "is-aux"]])
+                self.assertIn('<span class="v-role">主测</span>', raw)
+                self.assertIn('<span class="v-role is-aux">辅测</span>', raw)
+
+                s12 = find_part_section(dom, "q1.2")
+                self.assertIn("本问没有作答记录", s12.visible_text())
+                self.assertIsNotNone(s12.find(cls="muted-empty"))
+
+                s13 = find_part_section(dom, "q1.3")
+                self.assertNotIn("本问没有作答记录", s13.visible_text())
+                imgs = s13.find_all(tag="img")
+                self.assertTrue(imgs, "pure-image answer must render an <img> figure")
+                self.assertTrue(imgs[0].attrs.get("src", "").startswith("data:image/png;base64,"))
+                self.assertIn(pure_bytes, decoded_images(s13))
+                self.assertNotIn('<div class="rich"></div>', raw)
+                self.assertIsNone(re.search(r'<div class="rich">\s*</div>', raw),
+                                  "blank answers must not emit an empty .rich container")
+
+                s14 = find_part_section(dom, "q1.4")
+                self.assertIn("本问未附标准答案", s14.visible_text())
+                self.assertNotIn("本问没有作答记录", s14.visible_text())
+
+                nav = dom.find(tag="nav")
+                self.assertIsNotNone(nav, f"{label}: nav missing")
+                summary = nav.find(tag="summary")
+                self.assertIsNotNone(summary, f"{label}: nav summary missing")
+                self.assertEqual(summary.text().strip(), "题目导航")
+
+                dialog = dom.find(tag="dialog")
+                self.assertIsNotNone(dialog, f"{label}: lightbox dialog missing")
+                dlg_img = dialog.find(tag="img")
+                self.assertIsNotNone(dlg_img, f"{label}: lightbox img missing")
+                self.assertEqual(dlg_img.attrs.get("alt"), "原尺寸图片")
+                self.assertIn("zoomImg.alt=img.alt||'原尺寸图片'", raw)
+
+    # ------------------------------------------------------------------
+    # R29
+    # ------------------------------------------------------------------
+    def test_R29_mistakes_html_empty_state_copy(self):
+        """R29: mistakes.html with zero matched mistakes renders 本次筛选没有找到错题 copy and no verdict cards."""
+        c = self.new_course("r29", course_name="R29 错题本课程", exam_date="2026-12-20")
+        [pid] = self.add_points([point_spec("R29 全对考点", weight=2)], course=c)
+        rid, _, _ = self.draft_and_publish(simple_paper("R29 全对轮", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="R29 全对设问", answer="A", rubric="R"),
+        ]), course=c)
+        self.grade(rid, [gpart("q1.1", [res(pid, "全对")],
+                               answer_text="全对作答", analysis_md="全对解析")], course=c)
+        mk = self.ok_json("export", "mistakes", "--html", course=c)
+        self.assertEqual(mk.get("count"), 0)
+        path = c / "_agent" / "prep" / "views" / "mistakes.html"
+        self.assertTrue(path.is_file())
+        raw = path.read_text(encoding="utf-8")
+        self.assertIn("本次筛选没有找到错题", raw)
+        dom = parse_html(raw)
+        empty = dom.find(cls="empty-state")
+        self.assertIsNotNone(empty, "empty mistakes page must render .empty-state")
+        self.assertIn("本次筛选没有找到错题", empty.visible_text())
+        self.assertIsNone(dom.find(cls="assessment"), "empty mistakes page must not contain verdict cards")
