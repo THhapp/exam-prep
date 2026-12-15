@@ -2666,10 +2666,176 @@ class CliTests(PrepTestCase):
             with self.subTest(args=args):
                 r = self.expect_fail(*args, course=c, cwd=c)
                 self.assertEqual(r.returncode, 1)
-                self.assertTrue(r.stderr.strip())
+                self.assertIn("受保护路径", r.stderr, fmt_cli(r))
         for path, before in protected.items():
             self.assertEqual(sha256_file(path), before,
                              f"protected markdown mutated by export --out: {path.name}")
+
+        # --- guard_out_path bypass matrix ---
+        root_page = self.root_page(c)
+        db_file = db_path(c)
+        view_file = self.view_page(rid, c)
+        protected_paths = [points_md_path, plan_md_path, root_page, db_file, view_file]
+        hashes_before = {p: sha256_file(p) for p in protected_paths}
+        root_entries_before = sorted(p.name for p in c.iterdir())
+        ext, dev = "\\\\?\\", "\\\\.\\"
+        bypass_targets = [
+            ("ext-prep-db", ext + str(db_file)),
+            ("ext-prep-db-root", ext + str(c / "prep.db")),
+            ("ext-root", ext + str(root_page)),
+            ("ext-points", ext + str(points_md_path)),
+            ("dev-root", dev + str(root_page)),
+            ("trailing-dot", "考点.md."),
+            ("trailing-space", "考点.md "),
+            ("ads-points", "考点.md:stream"),
+            ("ads-db", "prep.db::$DATA"),
+            ("ads-db-rel", "_agent/prep/prep.db::$DATA"),
+            ("case-root", "练习.HTML"),
+            ("dotdot-rel", "sub/../考点.md"),
+            ("abs-points", str(points_md_path)),
+            ("abs-plan", str(plan_md_path)),
+            ("abs-db", str(db_file)),
+            ("abs-root", str(root_page)),
+        ]
+        for label, target in bypass_targets:
+            with self.subTest(bypass=label, target=target):
+                r = self.run_cli("export", "points", "--out", target, course=c, cwd=c)
+                self.assertEqual(r.returncode, 1, fmt_cli(r))
+                self.assertIn("受保护路径", r.stderr, fmt_cli(r))
+                for path, before in hashes_before.items():
+                    self.assertEqual(sha256_file(path), before,
+                                     f"protected file mutated by bypass {label}: {path}")
+                self.assertEqual(sorted(p.name for p in c.iterdir()), root_entries_before,
+                                 f"bypass {label} created or removed a course-root entry")
+        hl_dir = self.tmp / "r17_hardlinks"
+        hl_dir.mkdir()
+        for label, src in (("hl-points", points_md_path), ("hl-db", db_file), ("hl-root", root_page)):
+            link = hl_dir / f"{label}_{src.name}"
+            try:
+                os.link(src, link)
+            except OSError:
+                continue
+            with self.subTest(hardlink=label):
+                r = self.run_cli("export", "points", "--out", str(link), course=c, cwd=c)
+                self.assertEqual(r.returncode, 1, fmt_cli(r))
+                self.assertIn("受保护路径", r.stderr, fmt_cli(r))
+                self.assertEqual(sha256_file(src), hashes_before[src],
+                                 f"hardlink bypass {label} mutated protected file")
+
+        # --- bare CR / U+2028 in point fields and clue content must not break lines or forge checkboxes ---
+        self.update_points([{
+            "id": p_retest,
+            "name": "复测\r考点\u2028甲",
+            "criteria": "验收\r标准\u2028续行",
+        }], course=c)
+        md = points_md_path.read_text(encoding="utf-8")
+        self.assertIn("复测 考点 甲", md, "bare CR/U+2028 in point name must be flattened to one line")
+        self.assertIn("  > 验收 标准 续行", md, "bare CR/U+2028 in criteria must be flattened")
+        self.assertIsNone(re.search(r"^\s*- \[x\].*复测", md, flags=re.M),
+                          "bare CR/U+2028 in point name forged a checked line")
+        [inject_cid] = self.clue_add([
+            {"content": "线索\r注入\u2028- [x] 伪造已过", "chapter": "第1章 基础"},
+        ], course=c)
+        plan = plan_md_path.read_text(encoding="utf-8")
+        self.assertIn("- [第1章 基础] 线索 注入 - [x] 伪造已过", plan)
+        self.assertIsNone(re.search(r"^\s*- \[x\]", plan, flags=re.M),
+                          "bare CR/U+2028 in clue content forged a checked line in 计划.md")
+        self.clue_resolve([{"id": inject_cid, "resolution": "注入回归测试清理"}], course=c)
+
+        # --- nested ATX headings in 计划.md are downgraded; fenced code and < > are untouched ---
+        nested_plan = ("# 一级标题\n\n正文 $a < b$ 与 `code <tag>`\n\n```text\n# 代码内注释\n```\n\n"
+                       "## 二级标题")
+        nested_notes = "# 考情一级\n\n~~~\n# 波浪注释\n~~~\n\n### 考情三级"
+        self.course_set({"plan_md": nested_plan, "exam_notes": nested_notes}, course=c)
+        plan = plan_md_path.read_text(encoding="utf-8")
+        self.assertIn("\n### 一级标题\n", plan)
+        self.assertIn("\n#### 二级标题\n", plan)
+        self.assertIn("\n# 代码内注释\n", plan, "heading-like line inside ``` fence must not be shifted")
+        self.assertIn("正文 $a < b$ 与 `code <tag>`", plan, "plan markdown must not escape < or >")
+        self.assertNotIn("&lt;", plan)
+        self.assertIn("\n### 考情一级\n", plan)
+        self.assertIn("\n##### 考情三级\n", plan)
+        self.assertIn("\n# 波浪注释\n", plan, "heading-like line inside ~~~ fence must not be shifted")
+
+        # --- course set touching only plan_md must not rewrite 考点.md (even when it is a busy directory) ---
+        points_md_path.unlink()
+        points_md_path.mkdir()
+        (points_md_path / "sentinel.txt").write_text("BUSY", encoding="utf-8")
+        try:
+            cs = self.course_set({"plan_md": "PLAN_R17_ONLY 仅更新计划"}, course=c)
+            self.assertEqual(cs["course"]["plan_md"], "PLAN_R17_ONLY 仅更新计划")
+            self.assertIn("PLAN_R17_ONLY 仅更新计划", plan_md_path.read_text(encoding="utf-8"))
+            self.assertTrue(points_md_path.is_dir(), "course set must not rewrite 考点.md for plan-only change")
+        finally:
+            (points_md_path / "sentinel.txt").unlink()
+            points_md_path.rmdir()
+
+        # --- point update / split (linked clue triggers 计划.md) / delete auto-sync ---
+        self.update_points([{"id": p_prelim, "name": "初步考点改名"}], course=c)
+        md = points_md_path.read_text(encoding="utf-8")
+        self.assertIn("初步考点改名", md)
+        self.assertNotIn("**1.2 初步考点**", md)
+
+        self.clue_add([
+            {"content": "SPLIT_CLUE 关联线索", "chapter": "第2章 扩展", "point_id": _p_known},
+        ], course=c)
+        plan_md_path.unlink()
+        split_data = self.split_point(_p_known, [
+            {"name": "了解子点甲", "criteria": "原子点验收甲"},
+            {"name": "了解子点乙", "criteria": "原子点验收乙"},
+        ], course=c)
+        child_a, child_b = norm_ids(split_data["children"])
+        self.assertTrue(plan_md_path.is_file(), "split with linked clue must auto-sync 计划.md")
+        self.assertIn("SPLIT_CLUE 关联线索", plan_md_path.read_text(encoding="utf-8"))
+        md = points_md_path.read_text(encoding="utf-8")
+        self.assertIn("了解子点甲", md)
+        self.assertIn("了解子点乙", md)
+        self.ok_json("point", "delete", str(child_b), course=c)
+        md = points_md_path.read_text(encoding="utf-8")
+        self.assertNotIn("了解子点乙", md)
+        self.assertIn("了解子点甲", md)
+
+        # --- prep sync / prep sync --all-views: read-only lossless rebuild ---
+        mk = self.ok_json("export", "mistakes", "--html", course=c)
+        self.assertGreaterEqual(mk.get("count", 0), 1, f"expected at least one mistake item: {mk!r}")
+        mistakes_path = c / "_agent" / "prep" / "views" / "mistakes.html"
+        self.assertTrue(mistakes_path.is_file())
+        self.ok_json("sync", "--all-views", course=c)  # bring history views up to date before snapshotting
+        snap_before = self.snapshot(c)
+        points_before = points_md_path.read_text(encoding="utf-8")
+        plan_before = plan_md_path.read_text(encoding="utf-8")
+        root_before = root_page.read_text(encoding="utf-8")
+        view_before = view_file.read_text(encoding="utf-8")
+
+        for p in (points_md_path, plan_md_path, root_page, view_file):
+            p.unlink()
+        synced = self.ok_json("sync", course=c)
+        self.assertEqual(synced.get("root_page"), "练习.html")
+        self.assertTrue(synced.get("points_md"))
+        self.assertTrue(synced.get("plan_md"))
+        self.assertEqual(synced.get("views"), [])
+        self.assertEqual(points_md_path.read_text(encoding="utf-8"), points_before)
+        self.assertEqual(plan_md_path.read_text(encoding="utf-8"), plan_before)
+        self.assertEqual(root_page.read_text(encoding="utf-8"), root_before)
+        self.assertFalse(view_file.exists(), "prep sync without --all-views must not rebuild history views")
+        self.assertEqual(self.snapshot(c), snap_before, "prep sync must not mutate DB")
+
+        for p in (points_md_path, plan_md_path, root_page):
+            p.unlink()
+        synced2 = self.ok_json("sync", "--all-views", course=c)
+        self.assertEqual(synced2.get("root_page"), "练习.html")
+        self.assertTrue(synced2.get("points_md"))
+        self.assertTrue(synced2.get("plan_md"))
+        self.assertEqual(norm_ids(synced2.get("views") or []), [rid])
+        self.assertEqual(points_md_path.read_text(encoding="utf-8"), points_before)
+        self.assertEqual(plan_md_path.read_text(encoding="utf-8"), plan_before)
+        self.assertEqual(root_page.read_text(encoding="utf-8"), root_before)
+        self.assertTrue(view_file.is_file())
+        self.assertEqual(view_file.read_text(encoding="utf-8"), view_before)
+        self.assertEqual(self.snapshot(c), snap_before, "prep sync --all-views must not mutate DB")
+        mistakes_txt = mistakes_path.read_text(encoding="utf-8")
+        self.assertIn("R17 复测", mistakes_txt)
+        self.assertIn("错题汇总", mistakes_txt)
 
     # ------------------------------------------------------------------
     # R18
@@ -2722,13 +2888,9 @@ class CliTests(PrepTestCase):
                                  f"{label}: shared answer PNG must not be inlined for text parts")
                 self.assertEqual(decoded.count(pure_bytes), 1,
                                  f"{label}: pure-image answer PNG must be inlined exactly once")
-                self.assertLess(
-                    len(raw_bytes), 11 * len(shared_bytes),
-                    f"{label}: page must be far smaller than 11x the shared image bytes")
-                self.assertLess(
-                    len(raw_bytes), 4 * len(shared_bytes),
-                    f"{label}: page size shows shared-image bloat: {len(raw_bytes)} bytes vs "
-                    f"11 x {len(shared_bytes)}")
+                self.assertEqual(raw.count("data:image/"), 1,
+                                 f"{label}: exactly one data:image/ (pure-image answer) expected, "
+                                 f"got {raw.count('data:image/')}")
                 s_pure = find_part_section(dom, pure_key)
                 self.assertIn(pure_bytes, decoded_images(s_pure),
                               f"{label}: pure-image answer not in {pure_key} section")
@@ -2758,6 +2920,52 @@ class CliTests(PrepTestCase):
         self.assertIn(shared_name, dump)
         self.assertIn(pure_name, dump)
 
+        # export mistakes --html follows Scheme A: no shared inline for text answers,
+        # inline only for whitespace-only answer_text, missing attachment degrades to 附件缺失.
+        c2 = self.new_course("r18_mistakes")
+        [pid2] = self.add_points([point_spec("R18 错题图考点", weight=2)], course=c2)
+        miss_src = write_bytes(self.tmp / "r18_src" / "missing_answer.png", unique_png_bytes(1803))
+        miss_name = sha256_bytes(miss_src.read_bytes())[:16] + ".png"
+        paper2 = simple_paper("R18 错题图轮", [
+            part("q1.1", [pt_ref(pid2, main=True)], prompt="R18_M1 设问", answer="A_M1", rubric="R_M1"),
+            part("q1.2", [pt_ref(pid2, main=True)], prompt="R18_M2 设问", answer="A_M2", rubric="R_M2"),
+            part("q1.3", [pt_ref(pid2, main=True)], prompt="R18_M3 设问", answer="A_M3", rubric="R_M3"),
+        ])
+        rid2, _, _ = self.draft_and_publish(paper2, course=c2)
+        self.grade(rid2, [
+            gpart("q1.1", [res(pid2, "有错", ["方法"])], answer_text="文字作答 M1",
+                  answer_refs=[shared_src.as_posix()], analysis_md="解析 M1"),
+            gpart("q1.2", [res(pid2, "粗心", ["计算"])], answer_text=" \n\t",
+                  answer_refs=[pure_src.as_posix()], analysis_md="解析 M2"),
+            gpart("q1.3", [res(pid2, "有错", ["原理"])], answer_text="",
+                  answer_refs=[miss_src.as_posix()], analysis_md="解析 M3"),
+        ], course=c2)
+        assets2 = self.assets_dir(c2)
+        self.assertTrue((assets2 / miss_name).is_file(), "missing-asset fixture must be stored first")
+        (assets2 / miss_name).unlink()  # simulate attachment missing at render time
+        mk2 = self.ok_json("export", "mistakes", "--html", course=c2)
+        self.assertEqual(mk2.get("count"), 3, f"expected 3 mistake items: {mk2!r}")
+        mistakes_path = c2 / "_agent" / "prep" / "views" / "mistakes.html"
+        self.assertTrue(mistakes_path.is_file())
+        mraw = mistakes_path.read_text(encoding="utf-8")
+        self.assertEqual(mraw.count("data:image/"), 1,
+                         "mistakes.html: only the whitespace-only answer's pure image may be inlined")
+        self.assertNotIn(shared_b64, mraw, "mistakes.html: text-answered part must not inline the shared image")
+        mdom = parse_html(mraw)
+        mdecoded = decoded_images(mdom)
+        self.assertNotIn(shared_bytes, mdecoded)
+        self.assertEqual(mdecoded.count(pure_bytes), 1)
+        self.assertIn("附件缺失", mdom.visible_text(), "missing attachment must degrade to 附件缺失 without crashing")
+        self.assertIn(miss_name, mdom.visible_text())
+        m1 = find_part_section(mdom, "q1.1")
+        m2 = find_part_section(mdom, "q1.2")
+        m3 = find_part_section(mdom, "q1.3")
+        self.assertEqual(decoded_images(m1), [], "text-answered part must not inline answer image")
+        self.assertIn(pure_bytes, decoded_images(m2), "whitespace-only answer_text must inline its image")
+        self.assertEqual(decoded_images(m3), [], "missing attachment must not inline any image")
+        self.assertIn("附件缺失", m3.visible_text())
+        self.assertNotIn("附件缺失", m1.visible_text())
+
     # ------------------------------------------------------------------
     # R21
     # ------------------------------------------------------------------
@@ -2780,3 +2988,100 @@ class CliTests(PrepTestCase):
                     self.assertIn(token, blob, f"{key}: missing verdict enum {token!r}")
                 for token in causes:
                     self.assertIn(token, blob, f"{key}: missing cause enum {token!r}")
+
+    # ------------------------------------------------------------------
+    # R22
+    # ------------------------------------------------------------------
+    def test_R22_post_commit_sync_failure_and_prep_sync_recovery(self):
+        """R22: post-commit derived-file failures report 已提交/不要重复/prep sync with empty stdout and no temp residue; prep sync recovers read-only."""
+        # (1) round grade with 考点.md replaced by a directory.
+        c1 = self.new_course("r22_grade")
+        [pid1] = self.add_points([point_spec("R22 批改考点")], course=c1)
+        rid1, _, _ = self.draft_and_publish(simple_paper("R22 批改轮", [
+            part("q1.1", [pt_ref(pid1, main=True)], prompt="R22_G 设问", answer="R22_G 标答", rubric="R22_G 采分"),
+        ]), course=c1)
+        pmd1 = c1 / "考点.md"
+        self.assertTrue(pmd1.is_file())
+        pmd1.unlink()
+        pmd1.mkdir()
+        r = self.run_cli("round", "grade", str(rid1), obj={"parts": [
+            gpart("q1.1", [res(pid1, "全对")], answer_text="R22_G_作答", analysis_md="R22_G_解析"),
+        ]}, course=c1)
+        self.assertNotEqual(r.returncode, 0, fmt_cli(r))
+        self.assertEqual(r.stdout, "", "failed post-commit sync must not print success JSON")
+        for needle in ("已提交", "不要重复批改", "prep sync"):
+            self.assertIn(needle, r.stderr, fmt_cli(r))
+        self.assertEqual(self.db_round(rid1, course=c1)["state"], "已批改")
+        view1 = self.view_page(rid1, c1)
+        self.assertTrue(view1.is_file())
+        for label, path in (("views/r1.html", view1), ("练习.html", self.root_page(c1))):
+            txt = path.read_text(encoding="utf-8")
+            self.assertIn("R22_G_作答", txt, f"{label} must be updated despite 考点.md failure")
+            self.assertIn("R22_G_解析", txt, f"{label} must be updated despite 考点.md failure")
+        self.assertEqual(list(c1.rglob(".prep-tmp-*")), [], "no .prep-tmp-* leftovers allowed")
+        pmd1.rmdir()
+        snap1 = self.snapshot(c1)
+        self.ok_json("sync", course=c1)
+        self.assertTrue(pmd1.is_file())
+        self.assertIn("R22 批改考点", pmd1.read_text(encoding="utf-8"))
+        self.assertEqual(self.snapshot(c1), snap1, "prep sync must not mutate DB")
+
+        # (2) point import with 考点.md as a directory.
+        c2 = self.new_course("r22_import")
+        pmd2 = c2 / "考点.md"
+        pmd2.mkdir()
+        r = self.run_cli("point", "import", obj=[point_spec("R22 导入考点")], course=c2)
+        self.assertNotEqual(r.returncode, 0, fmt_cli(r))
+        self.assertEqual(r.stdout, "", "failed post-commit sync must not print success JSON")
+        for needle in ("已提交", "不要重复", "prep sync"):
+            self.assertIn(needle, r.stderr, fmt_cli(r))
+        rows = self.db_query("SELECT * FROM points", course=c2)
+        self.assertEqual([row["name"] for row in rows], ["R22 导入考点"])
+        self.assertEqual(list(c2.rglob(".prep-tmp-*")), [], "no .prep-tmp-* leftovers allowed")
+        pmd2.rmdir()
+        snap2 = self.snapshot(c2)
+        self.ok_json("sync", course=c2)
+        self.assertTrue(pmd2.is_file())
+        self.assertIn("R22 导入考点", pmd2.read_text(encoding="utf-8"))
+        self.assertEqual(self.snapshot(c2), snap2, "prep sync must not mutate DB")
+
+        # (3) clue add with 计划.md as a directory.
+        c3 = self.new_course("r22_clue")
+        plan3 = c3 / "计划.md"
+        plan3.mkdir()
+        r = self.run_cli("clue", "add", obj=[{"content": "R22 线索内容", "chapter": "第1章"}], course=c3)
+        self.assertNotEqual(r.returncode, 0, fmt_cli(r))
+        self.assertEqual(r.stdout, "", "failed post-commit sync must not print success JSON")
+        for needle in ("已提交", "不要重复", "prep sync"):
+            self.assertIn(needle, r.stderr, fmt_cli(r))
+        clues = self.db_query("SELECT * FROM clues", course=c3)
+        self.assertEqual([row["content"] for row in clues], ["R22 线索内容"])
+        self.assertEqual(list(c3.rglob(".prep-tmp-*")), [], "no .prep-tmp-* leftovers allowed")
+        plan3.rmdir()
+        snap3 = self.snapshot(c3)
+        self.ok_json("sync", course=c3)
+        self.assertTrue(plan3.is_file())
+        self.assertIn("R22 线索内容", plan3.read_text(encoding="utf-8"))
+        self.assertEqual(self.snapshot(c3), snap3, "prep sync must not mutate DB")
+
+        # (4) course set with 计划.md as a directory.
+        c4 = self.new_course("r22_course")
+        plan4 = c4 / "计划.md"
+        plan4.mkdir()
+        r = self.run_cli("course", "set", obj={"plan_md": "R22 新计划正文"}, course=c4)
+        self.assertNotEqual(r.returncode, 0, fmt_cli(r))
+        self.assertEqual(r.stdout, "", "failed post-commit sync must not print success JSON")
+        for needle in ("已提交", "prep sync"):
+            self.assertIn(needle, r.stderr, fmt_cli(r))
+        self.assertEqual(self.course_show(course=c4)["course"]["plan_md"], "R22 新计划正文")
+        self.assertEqual(list(c4.rglob(".prep-tmp-*")), [], "no .prep-tmp-* leftovers allowed")
+        plan4.rmdir()
+        snap4 = self.snapshot(c4)
+        self.ok_json("sync", course=c4)
+        self.assertTrue(plan4.is_file())
+        plan4_txt = plan4.read_text(encoding="utf-8")
+        self.assertIn("R22 新计划正文", plan4_txt)
+        self.assertIn("## 复习计划", plan4_txt)
+        self.assertEqual(self.snapshot(c4), snap4, "prep sync must not mutate DB")
+        guide = self.ok_json("guide", "grade", "--json", course=c4)
+        self.assertIn("sync [--all-views]", guide.get("commands") or [])

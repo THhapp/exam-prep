@@ -17,7 +17,7 @@ from .catalog import (
     init_course,
 )
 from .guide import GUIDE_PHASES, cmd_guide
-from .reports import cmd_export, cmd_status
+from .reports import cmd_export, cmd_status, cmd_sync
 from .rounds import (
     cmd_round_delete,
     cmd_round_draft,
@@ -85,6 +85,7 @@ def build_parser():
     _leaf(rnd, "delete", cmd_round_delete, pos=(("id", {}),))
 
     _leaf(sub, "status", cmd_status, chapter={}, json=BOOL)
+    _leaf(sub, "sync", cmd_sync, all_views=BOOL)
 
     export = sub.add_parser("export").add_subparsers(dest="export_kind", required=True)
     _leaf(export, "points", cmd_export, out={})
