@@ -7,18 +7,18 @@ import shutil
 try:
     from .helpers import (
         PrepTestCase, norm_id, point_spec, pt_ref, part, question, paper, simple_paper,
-        res, gpart, write_bytes, unique_png_bytes, unique_jpg_bytes, parse_html, load_html,
+        res, gpart, write_bytes, unique_png_bytes, unique_jpg_bytes, parse_html,
         html_text, find_part_section, find_by_id, css_text, script_texts, all_scripts_text,
-        img_srcs, decode_data_uri, decoded_images, find_meta_csp, iter_css_rules,
-        rules_matching, contains_marker,
+        decoded_images, find_meta_csp, iter_css_rules,
+        contains_marker,
     )
 except ImportError:
     from helpers import (
         PrepTestCase, norm_id, point_spec, pt_ref, part, question, paper, simple_paper,
-        res, gpart, write_bytes, unique_png_bytes, unique_jpg_bytes, parse_html, load_html,
+        res, gpart, write_bytes, unique_png_bytes, unique_jpg_bytes, parse_html,
         html_text, find_part_section, find_by_id, css_text, script_texts, all_scripts_text,
-        img_srcs, decode_data_uri, decoded_images, find_meta_csp, iter_css_rules,
-        rules_matching, contains_marker,
+        decoded_images, find_meta_csp, iter_css_rules,
+        contains_marker,
     )
 
 
@@ -161,16 +161,18 @@ class HtmlTests(PrepTestCase):
 
             # ⑤ **$x$** 与 $x**2$ -> 2 formulas, first wrapped in <strong>, second intact
             s5 = find_part_section(dom, "q1.5")
-            m5 = _math_nodes(s5)
+            prompt_rich = s5.find(cls="rich")
+            self.assertIsNotNone(prompt_rich, f"{label}: case5 prompt .rich container missing")
+            m5 = _math_nodes(prompt_rich)
             self.assertEqual(len(m5), 2, f"{label}: case5 must have 2 math")
             self.assertEqual([m.text().strip() for m in m5], ["x", "x**2"],
                              f"{label}: case5 math texts")
-            strongs = s5.find_all(tag="strong")
+            strongs = prompt_rich.find_all(tag="strong")
             self.assertEqual(len(strongs), 1, f"{label}: case5 must have exactly one <strong>")
             strong_maths = _math_nodes(strongs[0])
             self.assertEqual(len(strong_maths), 1, f"{label}: case5 strong must wrap math")
             self.assertEqual(strong_maths[0].text().strip(), "x")
-            self.assertNotIn("**", s5.visible_text().replace("x**2", ""),
+            self.assertNotIn("**", prompt_rich.visible_text().replace("x**2", ""),
                              f"{label}: case5 bold markers should be consumed outside math text")
 
             # ⑥ <script>alert(1)</script> -> 0 injected <script>, plain text shown
@@ -315,10 +317,13 @@ class HtmlTests(PrepTestCase):
         table = tables4[0]
         rows = table.find_all(tag="tr")
         self.assertGreaterEqual(len(rows), 36, f"table rows truncated: {len(rows)}")
-        table_text = table.text()
+        cells = [td.text().strip() for td in table.find_all(tag="td")]
         for marker in ("ROW_1", "ROW_17", "ROW_35", "V_35"):
-            self.assertIn(marker, table_text)
-        self.assertNotIn("ROW_1V_1", table_text)
+            self.assertIn(marker, cells, f"table cell missing {marker!r}")
+        self.assertIn("ROW_1", cells)
+        self.assertIn("V_1", cells)
+        self.assertFalse(any("ROW_1V_1" in cell for cell in cells),
+                         "adjacent table cells must not be glued into a single <td>")
         # Table must live in a .wide / .tbl / .tables wrapper.
         wrappers = []
         par = table.parent
@@ -712,3 +717,58 @@ class HtmlTests(PrepTestCase):
                 self.assertIn("filtered", css)
                 self.assertIn("beforeprint", scripts_all)
                 self.assertIn("afterprint", scripts_all)
+
+    # ------------------------------------------------------------------
+    # R03
+    # ------------------------------------------------------------------
+    def test_R03_template_placeholder_injection_escaped(self):
+        """R03: @@content@@/@@math@@ in course/title/stem/prompt/answer/analysis stay literal; no re-injection."""
+        course_name = "R03课程@@content@@与@@math@@名"
+        c = self.new_course("r03", course_name=course_name)
+        [pid] = self.add_points([point_spec("R03 占位符考点")], course=c)
+        title = "R03轮次@@content@@与@@math@@标题"
+        stem = "R03题干@@content@@与@@math@@结尾"
+        prompt = "R03设问@@content@@与@@math@@结尾"
+        answer_text = "R03作答@@content@@与@@math@@结尾"
+        analysis = "R03解析@@content@@与@@math@@结尾"
+        payload = simple_paper(title, [
+            part("q1.1", [pt_ref(pid, main=True)], prompt=prompt, answer="标答", rubric="采分"),
+        ], stem=stem)
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        expected_title = f"{course_name} · 第 {rid} 轮"
+
+        def check_page(path, label, must_contain):
+            raw = path.read_text(encoding="utf-8")
+            dom = parse_html(raw)
+            title_node = dom.find(tag="title")
+            self.assertIsNotNone(title_node, f"{label}: missing <title>")
+            self.assertEqual(title_node.text(), expected_title,
+                             f"{label}: <title> corrupted by placeholder injection")
+            self.assertEqual(title_node.find_all(), [],
+                             f"{label}: <title> contains injected HTML elements")
+            for literal in ("@@content@@", "@@math@@"):
+                self.assertIn(literal, title_node.text(),
+                              f"{label}: title lost literal {literal}")
+            body = dom.find(tag="body")
+            self.assertIsNotNone(body, f"{label}: missing <body>")
+            body_text = body.visible_text()
+            for literal in ("@@content@@", "@@math@@"):
+                self.assertIn(literal, body_text, f"{label}: body lost literal {literal}")
+            for marker in must_contain:
+                self.assertIn(marker, body_text, f"{label}: body missing {marker!r}")
+            scripts = script_texts(dom)
+            for s_text in scripts:
+                self.assertNotIn("@@content@@", s_text, f"{label}: placeholder leaked into script")
+            return len(scripts)
+
+        paper_scripts = check_page(self.root_page(c), "paper", (title, stem, prompt))
+        self.grade(rid, [gpart("q1.1", [res(pid, "全对")],
+                               answer_text=answer_text, analysis_md=analysis)], course=c)
+        view_scripts = check_page(self.view_page(rid, c), "view",
+                                  (title, stem, prompt, answer_text, analysis))
+        root_scripts = check_page(self.root_page(c), "root-review",
+                                  (title, stem, prompt, answer_text, analysis))
+        self.assertEqual(paper_scripts, view_scripts,
+                         "script element count changed between paper and review rendering")
+        self.assertEqual(view_scripts, root_scripts,
+                         "script element count changed between view and root-review rendering")

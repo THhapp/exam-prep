@@ -7,16 +7,14 @@ import json
 try:
     from .helpers import (
         PrepTestCase, norm_id, norm_ids, set_round_times, local_noon_days_ago_utc,
-        expected_days_since, point_spec, pt_ref, part, question, paper, simple_paper,
-        single_point_paper, res, gpart, contains_marker, ids_of_queue, json_text,
-        find_dicts_with_key,
+        expected_days_since, point_spec, pt_ref, part, simple_paper,
+        single_point_paper, res, gpart, contains_marker, ids_of_queue,
     )
 except ImportError:  # direct execution / discover -s tests
     from helpers import (
         PrepTestCase, norm_id, norm_ids, set_round_times, local_noon_days_ago_utc,
-        expected_days_since, point_spec, pt_ref, part, question, paper, simple_paper,
-        single_point_paper, res, gpart, contains_marker, ids_of_queue, json_text,
-        find_dicts_with_key,
+        expected_days_since, point_spec, pt_ref, part, simple_paper,
+        single_point_paper, res, gpart, contains_marker, ids_of_queue,
     )
 
 
@@ -277,7 +275,9 @@ class DeriveTests(PrepTestCase):
 
         # Regrade r1: 有错 -> 全对. Correct replay r1,r2,r3 ends 待复测 {方法};
         # a naive append/regrade-time ordering would end at 初步过/已过 with cleared causes.
-        self.grade(r1, [gpart("q1.1", [res(pid, "全对")], analysis_md="改判为全对")], course=c)
+        # Omit answer_text in the patch so the original "r1作答" must be preserved.
+        self.grade(r1, [{"part": "q1.1", "analysis_md": "改判为全对",
+                         "results": [res(pid, "全对")]}], course=c)
         self.assert_point(pid, course=c, state="待复测", slip_count=0, active_causes={"方法"})
         grades = self.db_grades(r1, course=c)
         self.assertEqual(len(grades), 1)
@@ -423,7 +423,7 @@ class DeriveTests(PrepTestCase):
         [qid] = self.add_points([point_spec("待批引用考点")], course=c2)
         self.draft_and_publish(single_point_paper("A03 待批", qid, main=True), course=c2)
         before_q = dict(self.point(qid, course=c2))
-        r = self.fail("point", "update", obj=[{"id": qid, "criteria": "待批期间试图修改验收标准"}], course=c2)
+        r = self.expect_fail("point", "update", obj=[{"id": qid, "criteria": "待批期间试图修改验收标准"}], course=c2)
         self.assert_mentions(r.combined, str(qid), f"p{qid}", "criteria", "待批")
         self.assertEqual(self.point(qid, course=c2)["criteria"], before_q["criteria"])
 
@@ -434,7 +434,7 @@ class DeriveTests(PrepTestCase):
         self.grade(r1, [gpart("q1.1", [res(hid, "全对")], answer_text="a", analysis_md="ok")], course=c3)
         orig = self.point(hid, course=c3)["criteria"]
         for blank in ("", "   "):
-            r = self.fail("point", "update", obj=[{"id": hid, "criteria": blank}], course=c3)
+            r = self.expect_fail("point", "update", obj=[{"id": hid, "criteria": blank}], course=c3)
             self.assert_mentions(r.combined, str(hid), f"p{hid}", "criteria", "验收")
             self.assertEqual(self.point(hid, course=c3)["criteria"], orig)
 

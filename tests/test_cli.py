@@ -3,30 +3,32 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import shutil
-import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 try:
     from .helpers import (
-        PrepTestCase, norm_id, norm_ids, db_path, fmt_cli, point_spec, pt_ref, part,
-        question, paper, simple_paper, single_point_paper, res, gpart, contains_marker,
-        find_part_dicts, find_dicts_with_key, grade_row_value, write_bytes,
+        PREP_SCRIPT, PrepTestCase, norm_id, norm_ids, db_path, fmt_cli, point_spec, pt_ref, part,
+        simple_paper, single_point_paper, res, gpart, contains_marker,
+        find_part_dicts, grade_row_value, write_bytes,
         find_part_section,
         unique_png_bytes, unique_jpg_bytes, parse_html, html_text, decoded_images,
-        find_meta_csp, find_by_id, css_text, all_scripts_text, tree_hashes, sha256_file,
-        sha256_bytes, ids_of_queue, json_text, set_round_times,
+        find_meta_csp, find_by_id, all_scripts_text, tree_hashes, sha256_file,
+        sha256_bytes, ids_of_queue, json_text,
     )
 except ImportError:
     from helpers import (
-        PrepTestCase, norm_id, norm_ids, db_path, fmt_cli, point_spec, pt_ref, part,
-        question, paper, simple_paper, single_point_paper, res, gpart, contains_marker,
-        find_part_dicts, find_dicts_with_key, grade_row_value, write_bytes,
+        PREP_SCRIPT, PrepTestCase, norm_id, norm_ids, db_path, fmt_cli, point_spec, pt_ref, part,
+        simple_paper, single_point_paper, res, gpart, contains_marker,
+        find_part_dicts, grade_row_value, write_bytes,
         find_part_section,
         unique_png_bytes, unique_jpg_bytes, parse_html, html_text, decoded_images,
-        find_meta_csp, find_by_id, css_text, all_scripts_text, tree_hashes, sha256_file,
-        sha256_bytes, ids_of_queue, json_text, set_round_times,
+        find_meta_csp, find_by_id, all_scripts_text, tree_hashes, sha256_file,
+        sha256_bytes, ids_of_queue, json_text,
     )
 
 
@@ -266,12 +268,12 @@ class CliTests(PrepTestCase):
         a, cc, d = self.add_points([
             point_spec("待批引用点"),
             point_spec("将被拆分点"),
-            point_spec("空标准点", criteria=""),
+            point_spec("待清空标准点", criteria="初始非空验收标准"),
         ], course=c)
         r1, _, _ = self.draft_and_publish(
             single_point_paper("T13 待批轮", a, main=True, part_key="q1.1"), course=c)
         snap_before = self.snapshot(c)
-        r = self.fail("point", "split", str(a), obj=[
+        r = self.expect_fail("point", "split", str(a), obj=[
             {"name": "子点1", "criteria": "子验收1"},
             {"name": "子点2", "criteria": "子验收2"},
         ], course=c)
@@ -293,19 +295,27 @@ class CliTests(PrepTestCase):
         self.assertEqual(len(split_resp["children"]), 2)
         self.assertEqual(self.point(cc, course=c)["status"], "已拆分")
 
-        r = self.fail("round", "publish", str(r2), course=c)
+        r = self.expect_fail("round", "publish", str(r2), course=c)
         self.assert_mentions(r.combined, "q1.1")
         self.assert_mentions(r.combined, str(cc), f"p{cc}")
         row = self.db_round(r2, course=c)
         self.assertEqual(row["state"], "草稿")
         self.assertIsNone(row["publish_seq"])
 
-        # Empty-criteria main point cannot be published.
+        # Empty-criteria main point cannot be published: draft succeeds while criteria is
+        # non-empty, then clearing criteria on the draft-only point is legal but publish must
+        # revalidate and reject atomically.
         draft_r3 = self.draft(simple_paper("T13 空标准草稿", [
             part("q1.1", [pt_ref(d, main=True)], prompt="引用空标准点", answer="A", rubric="R"),
         ]), course=c)
         r3 = norm_id(draft_r3["round_id"])
-        r = self.fail("round", "publish", str(r3), course=c)
+        self.assertEqual(draft_r3.get("state"), "草稿")
+        row3 = self.db_round(r3, course=c)
+        self.assertEqual(row3["state"], "草稿")
+        self.assertIsNone(row3["publish_seq"])
+        self.update_points([{"id": d, "criteria": ""}], course=c)
+        self.assertEqual(self.point(d, course=c)["criteria"], "")
+        r = self.expect_fail("round", "publish", str(r3), course=c)
         self.assert_mentions(r.combined, "q1.1")
         self.assert_mentions(r.combined, str(d), f"p{d}")
         row3 = self.db_round(r3, course=c)
@@ -414,7 +424,10 @@ class CliTests(PrepTestCase):
             decoded = decoded_images(dom)
             for label, data in (("question", q_bytes), ("page1", p1_bytes), ("page2", p2_bytes)):
                 self.assertIn(data, decoded, f"{label} image bytes not inlined in {path.name}")
-            for src in (img.attrs.get("src", "") for img in dom.find_all(tag="img")):
+            for img in dom.find_all(tag="img"):
+                src = img.attrs.get("src")
+                if src is None:
+                    continue
                 self.assertTrue(src.startswith("data:image/"),
                                 f"non-inline image src in {path.name}: {src[:80]!r}")
 
@@ -441,11 +454,11 @@ class CliTests(PrepTestCase):
         [pid] = self.add_points([point_spec("红线考点")], course=c)
 
         # Illegal control characters rejected with field location.
-        r = self.fail("course", "set", obj={"exam_notes": "bad\x0cform"}, course=c)
+        r = self.expect_fail("course", "set", obj={"exam_notes": "bad\x0cform"}, course=c)
         self.assert_mentions(r.combined, "exam_notes", "考情")
-        r = self.fail("course", "set", obj={"exam_notes": "bad\x08back"}, course=c)
+        r = self.expect_fail("course", "set", obj={"exam_notes": "bad\x08back"}, course=c)
         self.assert_mentions(r.combined, "exam_notes", "考情")
-        r = self.fail("round", "draft", obj=simple_paper("T17 控制符", [
+        r = self.expect_fail("round", "draft", obj=simple_paper("T17 控制符", [
             part("q1.1", [pt_ref(pid, main=True)], prompt="正常设问",
                  answer="bad\x08answer", rubric="R"),
         ]), course=c)
@@ -492,14 +505,14 @@ class CliTests(PrepTestCase):
         # preferences hard cap: 9th rejected and current full list returned; DB unchanged.
         prefs = [f"偏好短句{i}" for i in range(1, 9)]
         self.course_set({"preferences": prefs}, course=c)
-        r = self.fail("course", "set", obj={"preferences": prefs + ["第九条偏好"]}, course=c)
+        r = self.expect_fail("course", "set", obj={"preferences": prefs + ["第九条偏好"]}, course=c)
         for pref in prefs:
             self.assertIn(pref, r.combined, "rejection must return current full preferences")
         self.assertEqual(self.course_show(course=c)["course"]["preferences"], prefs)
 
         # Single item > 60 chars rejected too.
         over_long = ["长" * 61]
-        r = self.fail("course", "set", obj={"preferences": over_long}, course=c)
+        r = self.expect_fail("course", "set", obj={"preferences": over_long}, course=c)
         self.assert_mentions(r.combined, "60", "偏好", "preferences")
         self.assertEqual(self.course_show(course=c)["course"]["preferences"], prefs)
 
@@ -590,7 +603,7 @@ class CliTests(PrepTestCase):
             {"name": "乙子2", "criteria": "验收2"},
         ], course=c7)
         root7_before = sha256_file(self.root_page(c7))
-        r7 = self.fail("round", "publish", str(rid7), course=c7)
+        r7 = self.expect_fail("round", "publish", str(rid7), course=c7)
         self.assert_mentions(r7.combined, "q1.2")
         self.assert_mentions(r7.combined, str(b7), f"p{b7}")
         self.assertEqual(self.db_round(rid7, course=c7)["state"], "草稿")
@@ -619,7 +632,7 @@ class CliTests(PrepTestCase):
             part("q1.1", [pt_ref(pb, main=True)], prompt="二", answer="B", rubric="R"),
         ]), course=cp)
         bad_rid = norm_id(bad_draft["round_id"])
-        self.fail("round", "publish", str(bad_rid), course=cp)
+        self.expect_fail("round", "publish", str(bad_rid), course=cp)
         self.assertEqual(sha256_file(self.root_page(cp)), root_hash)
         self.assertEqual(self.db_round(ok_rid, course=cp), pending_row)
         pending = [r for r in self.db_rounds(course=cp) if r["state"] == "待批改"]
@@ -767,7 +780,7 @@ class CliTests(PrepTestCase):
         self.assertEqual(self.point(t_id, course=c1)["status"], "有效")
         # Illegal write of 已拆分 via update
         snap = self.snapshot(c1)
-        r = self.fail("point", "update", obj=[{"id": t_id, "status": "已拆分"}], course=c1)
+        r = self.expect_fail("point", "update", obj=[{"id": t_id, "status": "已拆分"}], course=c1)
         self.assert_mentions(r.combined, "已拆分", "status", str(t_id))
         self.assertEqual(self.snapshot(c1), snap)
         self.assertEqual(self.point(t_id, course=c1)["status"], "有效")
@@ -794,13 +807,13 @@ class CliTests(PrepTestCase):
 
         # Cannot restore a split parent
         snap = self.snapshot(c1)
-        r = self.fail("point", "update", obj=[{"id": s_id, "status": "有效"}], course=c1)
+        r = self.expect_fail("point", "update", obj=[{"id": s_id, "status": "有效"}], course=c1)
         self.assert_mentions(r.combined, "已拆分", str(s_id), "status")
         self.assertEqual(self.snapshot(c1), snap)
         self.assertEqual(self.point(s_id, course=c1)["status"], "已拆分")
 
         # Cannot delete parent referenced by split_from
-        r = self.fail("point", "delete", str(s_id), course=c1)
+        r = self.expect_fail("point", "delete", str(s_id), course=c1)
         self.assert_mentions(r.combined, str(s_id), f"p{s_id}", "split_from", "引用")
         self.assertIn(s_id, self.points(course=c1))
 
@@ -810,15 +823,15 @@ class CliTests(PrepTestCase):
                                 point_spec("待批点B")], course=c2)
         rid, _, _ = self.draft_and_publish(single_point_paper("A04 待批轮", a, main=True), course=c2)
         snap_pending = self.snapshot(c2)
-        r = self.fail("point", "update", obj=[{"id": a, "status": "已停用"}], course=c2)
+        r = self.expect_fail("point", "update", obj=[{"id": a, "status": "已停用"}], course=c2)
         self.assert_mentions(r.combined, str(a), "待批", "停用", "status")
         self.assertEqual(self.snapshot(c2), snap_pending)
         # move main point out of 考内 forbidden while pending
-        r = self.fail("point", "update", obj=[{"id": a, "scope": "了解"}], course=c2)
+        r = self.expect_fail("point", "update", obj=[{"id": a, "scope": "了解"}], course=c2)
         self.assert_mentions(r.combined, str(a), "考内", "scope", "待批")
         self.assertEqual(self.snapshot(c2), snap_pending)
         # mixed batch with 1 illegal item rolls back whole batch (B rename must not persist)
-        r = self.fail("point", "update", obj=[
+        r = self.expect_fail("point", "update", obj=[
             {"id": b, "name": "B改名不应生效"},
             {"id": a, "status": "已停用"},
         ], course=c2)
@@ -846,7 +859,7 @@ class CliTests(PrepTestCase):
         rid3, _, _ = self.draft_and_publish(single_point_paper("A04 已批轮", x, main=True), course=c3)
         self.grade(rid3, [gpart("q1.1", [res(x, "全对")], answer_text="a", analysis_md="ok")], course=c3)
         before3 = self.db_round(rid3, course=c3)
-        r = self.fail("round", "publish", str(rid3), course=c3)
+        r = self.expect_fail("round", "publish", str(rid3), course=c3)
         self.assert_mentions(r.combined, "已批改", "草稿", "state")
         self.assertEqual(self.db_round(rid3, course=c3), before3)
 
@@ -1271,7 +1284,7 @@ class CliTests(PrepTestCase):
         ]), course=c2)
         r3 = norm_id(d3["round_id"])
         root2_bytes = root2.read_bytes()
-        r = self.fail("round", "show", str(r3), "--html", course=c2)
+        r = self.expect_fail("round", "show", str(r3), "--html", course=c2)
         self.assert_mentions(r.combined, "草稿")
         self.assertEqual(root2.read_bytes(), root2_bytes)
 
@@ -1350,7 +1363,7 @@ class CliTests(PrepTestCase):
         mutual = self.tmp / "mutual_out.md"
         mutual.write_bytes(b"MUTUAL_SENTINEL\n")
         mutual_hash = sha256_file(mutual)
-        r = self.fail("export", "mistakes", "--html", "--out", str(mutual), course=c, cwd=c)
+        r = self.expect_fail("export", "mistakes", "--html", "--out", str(mutual), course=c, cwd=c)
         self.assert_mentions(r.combined, "--html", "--out", "互斥")
         self.assertEqual(sha256_file(mutual), mutual_hash)
 
@@ -1506,3 +1519,292 @@ class CliTests(PrepTestCase):
         # status text still exits 0 with pure-readable output.
         st_text = self.ok("status", course=c).stdout
         self.assertIn("规模课程 408", st_text)
+
+    # ------------------------------------------------------------------
+    # R01
+    # ------------------------------------------------------------------
+    def test_R01_unsupported_image_ext_rejected_no_orphan(self):
+        """R01: .bmp question/answer images rejected with exit 1, DB unchanged, no orphan asset file."""
+        c = self.new_course("r01")
+        [pid] = self.add_points([point_spec("R01 图片格式考点")], course=c)
+        bmp = write_bytes(self.tmp / "r01_src" / "bad.bmp", b"BM" + b"r01-bitmap-fixture")
+        bmp_name = sha256_bytes(bmp.read_bytes())[:16] + ".bmp"
+        assets_dir = self.assets_dir(c)
+        assets_before = tree_hashes(assets_dir)
+
+        # .bmp question image in round draft is rejected before writing any asset.
+        draft_payload = simple_paper("R01 BMP题图草稿", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="题图", answer="A", rubric="R"),
+        ], images=[bmp.as_posix()])
+        r = self.expect_fail("round", "draft", obj=draft_payload, course=c)
+        self.assert_mentions(r.combined, "bmp", "不支持", "格式")
+        self.assertEqual(self.db_rounds(course=c), [], "rejected draft must not create a round")
+        self.assertEqual(tree_hashes(assets_dir), assets_before,
+                         "rejected draft left an orphan asset file")
+        self.assertFalse((assets_dir / bmp_name).exists())
+
+        # .bmp answer attachment in round grade is rejected; round stays 待批改, no grades.
+        rid, _, _ = self.draft_and_publish(
+            single_point_paper("R01 合法轮", pid, main=True), course=c)
+        assets_before = tree_hashes(assets_dir)
+        snap_before = self.snapshot(c)
+        r = self.grade_fail(rid, [
+            gpart("q1.1", [res(pid, "全对")], answer_text="作答文本",
+                  analysis_md="解析文本", answer_refs=[bmp.as_posix()]),
+        ], course=c)
+        self.assert_mentions(r.combined, "bmp", "不支持", "格式")
+        self.assertEqual(self.db_round(rid, course=c)["state"], "待批改")
+        self.assertEqual(self.db_grades(rid, course=c), [])
+        self.assertEqual(self.snapshot(c), snap_before, "rejected grade must not modify DB")
+        self.assertEqual(tree_hashes(assets_dir), assets_before,
+                         "rejected grade left an orphan asset file")
+        self.assertFalse((assets_dir / bmp_name).exists())
+
+    # ------------------------------------------------------------------
+    # R02
+    # ------------------------------------------------------------------
+    def test_R02_windows_gbk_stdout_utf8_json(self):
+        """R02: PYTHONUTF8 cleared + PYTHONIOENCODING=gbk still yields UTF-8 JSON stdout for non-GBK symbols."""
+        c = self.new_course("r02")
+        env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() not in ("PYTHONUTF8", "PYTHONIOENCODING")
+        }
+        env["PYTHONIOENCODING"] = "gbk"
+        notes = "非 GBK 字符必须保持 UTF-8 JSON：✓ → ∑"
+
+        def run_raw(*args, obj=None):
+            cmd = [sys.executable, str(PREP_SCRIPT), "--dir", str(c), *args]
+            data = None if obj is None else json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            proc = subprocess.run(cmd, input=data, cwd=str(c), env=env,
+                                  capture_output=True, timeout=120)
+            self.assertEqual(
+                proc.returncode, 0,
+                f"cmd={cmd}\nexit={proc.returncode}\n"
+                f"stdout={proc.stdout[:1000]!r}\nstderr={proc.stderr[:1000]!r}",
+            )
+            text = proc.stdout.decode("utf-8")
+            return json.loads(text)
+
+        set_data = run_raw("course", "set", "--stdin", obj={"exam_notes": notes})
+        self.assertEqual(set_data["course"]["exam_notes"], notes)
+        status_data = run_raw("status", "--json")
+        self.assertIs(status_data.get("initialized"), True)
+        self.assertEqual(status_data["course"]["exam_notes"], notes)
+
+    # ------------------------------------------------------------------
+    # R04
+    # ------------------------------------------------------------------
+    def test_R04_history_point_deactivate_clear_reactivate_blocked(self):
+        """R04: published-history point cannot clear criteria via deactivate then reactivate."""
+        c = self.new_course("r04")
+        [pid] = self.add_points([point_spec("R04 历史绕过考点")], course=c)
+        rid, _, _ = self.draft_and_publish(
+            single_point_paper("R04 历史轮", pid, main=True), course=c)
+        self.grade(rid, [gpart("q1.1", [res(pid, "全对")],
+                               answer_text="作答", analysis_md="解析")], course=c)
+
+        # Legal: deactivate while clearing criteria (point is inactive, no pending reference).
+        self.update_points([{"id": pid, "status": "已停用", "criteria": ""}], course=c)
+        p = self.point(pid, course=c)
+        self.assertEqual(p["status"], "已停用")
+        self.assertEqual(p["criteria"], "")
+
+        # Illegal: reactivate with empty criteria even though criteria was already cleared.
+        snap = self.snapshot(c)
+        r = self.expect_fail("point", "update", obj=[{"id": pid, "status": "有效"}], course=c)
+        self.assertIn(f"p{pid}", r.combined)
+        self.assert_mentions(r.combined, "criteria", "验收")
+        self.assertEqual(self.snapshot(c), snap, "rejected reactivation must not modify DB")
+        p = self.point(pid, course=c)
+        self.assertEqual(p["status"], "已停用")
+        self.assertEqual(p["criteria"], "")
+
+        # Legal: reactivate only with non-empty criteria.
+        self.update_points(
+            [{"id": pid, "status": "有效", "criteria": "恢复后的非空验收标准"}], course=c)
+        p = self.point(pid, course=c)
+        self.assertEqual(p["status"], "有效")
+        self.assertEqual(p["criteria"], "恢复后的非空验收标准")
+
+    # ------------------------------------------------------------------
+    # R05
+    # ------------------------------------------------------------------
+    def test_R05_huge_int_id_clean_error(self):
+        """R05: integer IDs above SQLite 64-bit range exit 1 with 错误 line and no traceback."""
+        c = self.new_course("r05")
+        huge = "999999999999999999999999"
+        for args in (("point", "delete", huge), ("round", "show", huge)):
+            with self.subTest(args=args):
+                r = self.expect_fail(*args, course=c)
+                self.assertIn("错误", r.stderr, fmt_cli(r))
+                self.assertNotIn("Traceback", r.stderr, fmt_cli(r))
+
+    # ------------------------------------------------------------------
+    # R06
+    # ------------------------------------------------------------------
+    def test_R06_guide_fields_and_all_examples(self):
+        """R06: guide phase JSON has non-empty fields (whitelist/defaults) plus all 10 example kinds; text has no placeholder ellipsis."""
+        c = self.new_course("r06")
+        expected_examples = {
+            "course_set", "point_import", "point_update", "point_split",
+            "clue_add", "clue_resolve", "round_draft", "round_update",
+            "round_grade", "round_grade_regrade",
+        }
+        collected = set()
+        fields_blobs = []
+        for phase in ("init", "practice", "grade"):
+            with self.subTest(phase=phase):
+                data = self.ok_json("guide", phase, "--json", course=c)
+                self.assertIsInstance(data, dict)
+                self.assertIn("fields", data, f"guide {phase} --json missing 'fields'")
+                self.assertTrue(data["fields"], f"guide {phase} --json has empty fields")
+                self.assertIn("examples", data, f"guide {phase} --json missing 'examples'")
+                self.assertTrue(data["examples"], f"guide {phase} --json has empty examples")
+                fields_blobs.append(json_text(data["fields"]))
+                examples = data["examples"]
+                self.assertIsInstance(examples, dict,
+                                      f"guide {phase} --json examples must be a named mapping")
+                collected.update(str(k) for k in examples)
+                text = self.ok("guide", phase, course=c).stdout
+                self.assertTrue(text.strip(), f"guide {phase} text output empty")
+                self.assertNotIn("clue add|list|resolve", text)
+
+        self.assertTrue(
+            expected_examples <= collected,
+            f"guide examples missing kinds: {sorted(expected_examples - collected)}; got {sorted(collected)}",
+        )
+        fields_text = "\n".join(fields_blobs)
+        fields_low = fields_text.lower()
+        for token in ("is_main", "is_objective", "scope", "weight", "erratum", "preferences"):
+            self.assertIn(token, fields_low, f"guide fields whitelist missing {token!r}")
+        self.assertTrue(
+            any(word in fields_low for word in ("默认", "缺省", "default")),
+            f"guide fields must state default rules: {fields_text[:1000]!r}",
+        )
+        self.assertIn("60", fields_text)
+
+    # ------------------------------------------------------------------
+    # R07
+    # ------------------------------------------------------------------
+    def test_R07_first_grade_oneway_is_main_downgrade(self):
+        """R07: first grade allows main->aux downgrade (stored 0, no main win) and rejects aux->main."""
+        c1 = self.new_course("r07_downgrade")
+        [pid] = self.add_points([point_spec("R07 主降辅考点", weight=2)], course=c1)
+        rid, _, _ = self.draft_and_publish(
+            single_point_paper("R07 主降辅轮", pid, main=True), course=c1)
+        out = self.grade(rid, [
+            gpart("q1.1", [res(pid, "全对", is_main=False)],
+                  answer_text="作答", analysis_md="解析"),
+        ], course=c1)
+        self.assertEqual(out.get("state"), "已批改")
+        rows = self.db_grades(rid, course=c1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(int(rows[0]["is_main"]), 0)
+        p = self.assert_point(pid, course=c1, state="未测", slip_count=0, active_causes=[])
+        self.assertEqual(int(p.get("win_count", 0)), 0, "downgraded aux row must not count as main win")
+
+        c2 = self.new_course("r07_upgrade")
+        main_pt, aux_pt = self.add_points([
+            point_spec("R07 主测点"), point_spec("R07 辅测点"),
+        ], course=c2)
+        payload = simple_paper("R07 辅升主轮", [
+            part("q1.1", [pt_ref(main_pt, main=True)], prompt="主测问", answer="A", rubric="R"),
+            part("q1.2", [pt_ref(aux_pt, main=False)], prompt="辅测问", answer="B", rubric="R"),
+        ])
+        rid2, _, _ = self.draft_and_publish(payload, course=c2)
+        snap = self.snapshot(c2)
+        r = self.grade_fail(rid2, [
+            gpart("q1.1", [res(main_pt, "全对")], answer_text="a1", analysis_md="ok1"),
+            gpart("q1.2", [res(aux_pt, "全对", is_main=True)],
+                  answer_text="a2", analysis_md="ok2"),
+        ], course=c2)
+        self.assertIn("is_main", r.combined)
+        self.assert_mentions(r.combined, f"p{aux_pt}", str(aux_pt))
+        self.assertEqual(self.snapshot(c2), snap, "rejected aux->main grade must not modify DB")
+        self.assertEqual(self.db_round(rid2, course=c2)["state"], "待批改")
+        self.assertEqual(self.db_grades(rid2, course=c2), [])
+
+    # ------------------------------------------------------------------
+    # R08
+    # ------------------------------------------------------------------
+    def test_R08_point_list_detail_text_and_math_warnings(self):
+        """R08: point list --detail text includes source/recent_questions; point split/clue add warn on math TAB/CR."""
+        c = self.new_course("r08")
+        source_marker = "R08_SOURCE_MARKER"
+        recent_marker = "R08_RECENT_QUESTION_MARKER"
+        pid, split_pid = self.add_points([
+            point_spec("R08 详情考点", source=source_marker),
+            point_spec("R08 拆分源点"),
+        ], course=c)
+        self.draft_and_publish(simple_paper(
+            "R08 详情轮",
+            [part("q1.1", [pt_ref(pid, main=True)],
+                  prompt=recent_marker + "_PROMPT", answer="A", rubric="R")],
+            stem="题干 " + recent_marker + "_STEM",
+            qtitle="题 " + recent_marker + "_TITLE",
+        ), course=c)
+        text = self.ok("point", "list", "--detail", course=c).stdout
+        self.assertIn(source_marker, text, "point list --detail text missing source")
+        self.assertIn(recent_marker, text, "point list --detail text missing recent_questions summary")
+
+        math_tab = "$" + chr(9) + "heta$"   # single unescaped backslash \theta -> TAB in $...$
+        math_cr = "$a" + chr(13) + "b$"
+        split_resp = self.split_point(split_pid, [
+            {"name": "R08子点甲", "criteria": "子甲验收", "scope_note": "说明 " + math_tab},
+            {"name": "R08子点乙", "criteria": "子乙验收", "source": "来源 " + math_cr},
+        ], course=c)
+        warnings = split_resp.get("warnings")
+        self.assertIsInstance(warnings, list,
+                              f"point split must return warnings for math TAB/CR: {split_resp!r}")
+        self.assertTrue(warnings, f"point split warnings empty for math TAB/CR: {split_resp!r}")
+
+        clue_resp = self.ok_json("clue", "add", obj=[
+            {"content": "线索含 " + math_tab, "source": "来源 " + math_cr},
+        ], course=c)
+        self.assertEqual(len(clue_resp.get("added") or []), 1)
+        cwarn = clue_resp.get("warnings")
+        self.assertIsInstance(cwarn, list,
+                              f"clue add must return warnings for math TAB/CR: {clue_resp!r}")
+        self.assertTrue(cwarn, f"clue add warnings empty for math TAB/CR: {clue_resp!r}")
+
+    # ------------------------------------------------------------------
+    # R09
+    # ------------------------------------------------------------------
+    def test_R09_rejected_draft_and_grade_no_orphan_asset(self):
+        """R09: rejected draft (no main point) and rejected grade (粗心 bad cause) leave no orphan PNG asset."""
+        c = self.new_course("r09")
+        [pid] = self.add_points([point_spec("R09 孤儿资产考点")], course=c)
+        assets_dir = self.assets_dir(c)
+        q_src = write_bytes(self.tmp / "r09_src" / "q.png", unique_png_bytes(9091))
+        a_src = write_bytes(self.tmp / "r09_src" / "a.png", unique_png_bytes(9092))
+        q_name = sha256_bytes(q_src.read_bytes())[:16] + ".png"
+        a_name = sha256_bytes(a_src.read_bytes())[:16] + ".png"
+
+        # Valid .png question image, but draft fails validation (no main point).
+        assets_before = tree_hashes(assets_dir)
+        r = self.expect_fail("round", "draft", obj=simple_paper("R09 缺主测草稿", [
+            part("q1.1", [pt_ref(pid, main=False)], prompt="无主测", answer="A", rubric="R"),
+        ], images=[q_src.as_posix()]), course=c)
+        self.assert_mentions(r.combined, "主测", "is_main")
+        self.assertEqual(self.db_rounds(course=c), [])
+        self.assertEqual(tree_hashes(assets_dir), assets_before,
+                         "rejected draft left an orphan asset file")
+        self.assertFalse((assets_dir / q_name).exists())
+
+        # Published pending round: fail first grade with 粗心 + ability-only cause.
+        rid, _, _ = self.draft_and_publish(
+            single_point_paper("R09 合法轮", pid, main=True), course=c)
+        assets_before = tree_hashes(assets_dir)
+        snap = self.snapshot(c)
+        r = self.grade_fail(rid, [
+            gpart("q1.1", [res(pid, "粗心", ["原理"])], answer_text="作答",
+                  analysis_md="解析", answer_refs=[a_src.as_posix()]),
+        ], course=c)
+        self.assert_mentions(r.combined, "causes", "错因", "粗心")
+        self.assertEqual(self.db_round(rid, course=c)["state"], "待批改")
+        self.assertEqual(self.db_grades(rid, course=c), [])
+        self.assertEqual(self.snapshot(c), snap, "rejected grade must not modify DB")
+        self.assertEqual(tree_hashes(assets_dir), assets_before,
+                         "rejected grade left an orphan asset file")
+        self.assertFalse((assets_dir / a_name).exists())
