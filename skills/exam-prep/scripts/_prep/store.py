@@ -1,4 +1,4 @@
-"""exam-prep v0.3 模块化引擎·底层根模块：常量、校验、SQLite 会话与共享数据访问（仅依赖标准库）。"""
+"""exam-prep v0.4 模块化引擎·底层根模块：常量、校验、SQLite 会话与共享数据访问（仅依赖标准库）。"""
 import contextlib
 import hashlib
 import json
@@ -35,7 +35,7 @@ CREATE TABLE course (
     exam_date        TEXT,
     exam_notes       TEXT    NOT NULL DEFAULT '',
     preferences_json TEXT    NOT NULL DEFAULT '[]',
-    plan_md          TEXT    NOT NULL DEFAULT '',
+    roadmap_json     TEXT    NOT NULL DEFAULT '[]',
     updated_at       TEXT    NOT NULL
 );
 CREATE TABLE points (
@@ -240,7 +240,8 @@ def prep_paths(course):
     base = root / "_agent" / "prep"
     return {"root": root, "base": base, "db": base / "prep.db", "assets": base / "assets",
             "views": base / "views", "root_page": root / "练习.html",
-            "points_md": root / "考点.md", "plan_md": root / "计划.md"}
+            "points_md": root / "考点.md", "outline_md": root / "备考纲要.md",
+            "study_plan_md": root / "复习计划.md"}
 
 
 _OPEN_DBS = []
@@ -300,8 +301,112 @@ def course_dict(conn):
     if row is None:
         raise ValueError("course 表缺少 id=1 行，数据库损坏")
     return {"name": row["name"], "exam_date": row["exam_date"], "exam_notes": row["exam_notes"],
-            "preferences": json.loads(row["preferences_json"]), "plan_md": row["plan_md"],
+            "preferences": json.loads(row["preferences_json"]), "roadmap": json.loads(row["roadmap_json"]),
             "updated_at": row["updated_at"]}
+
+
+def _read_roadmap(conn):
+    row = conn.execute("SELECT roadmap_json FROM course WHERE id = 1").fetchone()
+    if row is None:
+        raise ValueError("course 表缺少 id=1 行，数据库损坏")
+    raw = row[0] if row[0] is not None else "[]"
+    return json.loads(raw)
+
+
+def _write_roadmap(conn, roadmap):
+    conn.execute("UPDATE course SET roadmap_json = ?, updated_at = ? WHERE id = 1",
+                 (json.dumps(roadmap, ensure_ascii=False), now_utc()))
+
+
+def validate_roadmap(conn, items, warnings):
+    """校验并规范化 course roadmap（轮次预安排）；空数组表示清空。"""
+    if not isinstance(items, list):
+        raise ValueError("roadmap 必须为 JSON 数组")
+    normalized = []
+    for i, item in enumerate(items):
+        where = f"roadmap[{i}]"
+        reject_unknown(item, ("chapter", "title", "point_ids", "focus"), where)
+        title = as_text(item.get("title"), f"{where}.title", required=True)
+        chapter = as_text(item.get("chapter", ""), f"{where}.chapter")
+        focus = as_text(item.get("focus", ""), f"{where}.focus")
+        raw_ids = item.get("point_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise ValueError(f"{where}.point_ids 必须为非空 ID 数组")
+        pids = []
+        for j, raw_pid in enumerate(raw_ids):
+            pid = parse_id(raw_pid, f"{where}.point_ids[{j}]")
+            if pid in pids:
+                raise ValueError(f"{where}.point_ids 中重复：p{pid}")
+            prow = conn.execute("SELECT status, scope FROM points WHERE id = ?", (pid,)).fetchone()
+            if prow is None:
+                raise ValueError(f"{where}.point_ids[{j}] 考点 p{pid} 不存在")
+            if prow[0] != "有效":
+                raise ValueError(f"{where}.point_ids[{j}] 考点 p{pid} 状态为 {prow[0]}，仅 '有效' 考点可进入 roadmap")
+            if prow[1] != "考内":
+                raise ValueError(f"{where}.point_ids[{j}] 考点 p{pid} 范围为 {prow[1]}，仅 '考内' 考点可进入 roadmap")
+            pids.append(pid)
+        scan_math_warnings(chapter, f"{where}.chapter", warnings)
+        scan_math_warnings(title, f"{where}.title", warnings)
+        scan_math_warnings(focus, f"{where}.focus", warnings)
+        normalized.append({"chapter": chapter, "title": title, "point_ids": pids, "focus": focus})
+    if normalized:
+        covered = {pid for item in normalized for pid in item["point_ids"]}
+        all_ids = [r[0] for r in conn.execute(
+            "SELECT id FROM points WHERE status = '有效' AND scope = '考内' ORDER BY id")]
+        uncovered = sorted(pid for pid in all_ids if pid not in covered)
+        if uncovered:
+            preview = ", ".join(f"p{i}" for i in uncovered[:10]) + (" 等" if len(uncovered) > 10 else "")
+            warnings.append(f"roadmap 未覆盖 {len(uncovered)} 个考内考点：{preview}")
+    return normalized
+
+
+def replace_point_in_roadmap(conn, old_pid, new_pids):
+    """在 roadmap 条目内原地把 old_pid 展开为 new_pids（保持顺序并按条目内去重）。"""
+    roadmap = _read_roadmap(conn)
+    changed = False
+    for item in roadmap:
+        ids = item.get("point_ids", [])
+        if old_pid not in ids:
+            continue
+        rebuilt = []
+        for pid in ids:
+            if pid == old_pid:
+                for npid in new_pids:
+                    if npid not in rebuilt:
+                        rebuilt.append(npid)
+            elif pid not in rebuilt:
+                rebuilt.append(pid)
+        item["point_ids"] = rebuilt
+        changed = True
+    if changed:
+        _write_roadmap(conn, roadmap)
+    return changed
+
+
+def prune_points_from_roadmap(conn, removed_pids, warnings=None):
+    """从 roadmap 条目中滤掉 removed_pids；条目清空时移除该计划轮次并记录提醒。"""
+    removed_set = set(removed_pids)
+    if not removed_set:
+        return False
+    roadmap = _read_roadmap(conn)
+    changed = False
+    kept = []
+    for item in roadmap:
+        ids = item.get("point_ids", [])
+        remaining = [pid for pid in ids if pid not in removed_set]
+        if len(remaining) == len(ids):
+            kept.append(item)
+            continue
+        changed = True
+        if remaining:
+            item["point_ids"] = remaining
+            kept.append(item)
+        elif warnings is not None:
+            warnings.append(
+                f"roadmap 中计划轮次「{item.get('title', '')}」的考点已全部移出考内或删除，已自动移除该计划轮次")
+    if changed:
+        _write_roadmap(conn, kept)
+    return changed
 
 
 def clue_view(row):
