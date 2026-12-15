@@ -6,7 +6,7 @@ import shutil
 
 try:
     from .helpers import (
-        PrepTestCase, norm_id, point_spec, pt_ref, part, question, paper, simple_paper,
+        PREP_SCRIPT, PrepTestCase, norm_id, point_spec, pt_ref, part, question, paper, simple_paper,
         res, gpart, write_bytes, unique_png_bytes, unique_jpg_bytes, parse_html,
         html_text, find_part_section, find_by_id, css_text, script_texts, all_scripts_text,
         decoded_images, find_meta_csp, iter_css_rules,
@@ -14,7 +14,7 @@ try:
     )
 except ImportError:
     from helpers import (
-        PrepTestCase, norm_id, point_spec, pt_ref, part, question, paper, simple_paper,
+        PREP_SCRIPT, PrepTestCase, norm_id, point_spec, pt_ref, part, question, paper, simple_paper,
         res, gpart, write_bytes, unique_png_bytes, unique_jpg_bytes, parse_html,
         html_text, find_part_section, find_by_id, css_text, script_texts, all_scripts_text,
         decoded_images, find_meta_csp, iter_css_rules,
@@ -217,7 +217,7 @@ class HtmlTests(PrepTestCase):
     # T20
     # ------------------------------------------------------------------
     def test_T20_long_answer_folding_print_css_and_constructs(self):
-        """T20: block math/code never cut, long answer folds safely, print CSS covers wide math/tables."""
+        """T20: block math/code never cut, long answer folds safely, and the print feature is fully removed."""
         c = self.new_course("t20")
         [pid] = self.add_points([point_spec("长标答考点", weight=2)], course=c)
 
@@ -352,55 +352,22 @@ class HtmlTests(PrepTestCase):
             self.assertNotIn("code line 2 CODE_Q15", ptxt)
             self.assertNotIn("TABLE_Q15", ptxt)
 
-        # Print CSS + JS contract.
+        # v0.3.1 product decision: the print feature is removed entirely.
         css = css_text(dom)
-        rules = iter_css_rules(css)
-        print_rules = _print_rules(css)
-        self.assertTrue(print_rules, "page must contain an @media print block")
-
-        math_block_rules = [
-            (media, sel, decl)
-            for media, sel, decl in rules
-            if re.search(r"math\[data-block\s*=\s*[\"']?1[\"']?\]", sel)
-        ]
-        self.assertTrue(math_block_rules, "print CSS must cover .math[data-block=\"1\"]")
-        print_math_block_rules = [
-            (sel, decl) for media, sel, decl in math_block_rules if "print" in media.lower()
-        ]
-        self.assertTrue(print_math_block_rules,
-                        ".math[data-block=\"1\"] must be covered inside @media print")
-        allow_re = re.compile(
-            r"(white-space\s*:\s*(normal|pre-wrap|break-spaces))"
-            r"|(overflow(-x)?\s*:\s*visible)"
-            r"|(max-width\s*:\s*100%)"
-            r"|(overflow-wrap\s*:)|(word-break\s*:)"
-        )
-        self.assertTrue(
-            any(allow_re.search(decl) for _, decl in print_math_block_rules),
-            f"print .math[data-block=\"1\"] must allow wrapping/visible overflow: {print_math_block_rules}",
-        )
-        for _, decl in print_math_block_rules:
-            self.assertFalse(re.search(r"overflow(-x)?\s*:\s*(hidden|scroll|auto)", decl),
-                             f"print .math[data-block=\"1\"] must not clip: {decl}")
-
-        for media, sel, decl in rules:
-            if re.search(r"\.(pair|tbl)\b", sel):
-                self.assertFalse(
-                    re.search(r"(break-inside|page-break-inside)\s*:\s*avoid", decl),
-                    f"found break-inside:avoid on {sel!r} ({media}): {decl}",
-                )
-
-        scripts = all_scripts_text(dom)
-        self.assertIn("beforeprint", scripts, "beforeprint handler missing")
-        self.assertIn("afterprint", scripts, "afterprint handler missing")
-        self.assertIn("details", scripts, "beforeprint/afterprint logic must handle <details>")
-        self.assertTrue(
-            re.search(
-                r"\.open\s*=|(?:set|remove|toggle)Attribute\(\s*['\"]open",
-                scripts,
-            ),
-            "beforeprint/afterprint logic must expand and restore <details> open state",
-        )
+        self.assertEqual(_print_rules(css), [], "page must not contain any @media print rules")
+        self.assertIsNone(find_by_id(dom, "print"), "removed #print control must not exist")
+        tpl_path = PREP_SCRIPT.parent / "practice.html"
+        self.assertTrue(tpl_path.is_file(), f"template missing: {tpl_path}")
+        pages = {
+            "template": tpl_path.read_text(encoding="utf-8"),
+            "view": raw,
+            "root": self.root_page(c).read_text(encoding="utf-8"),
+        }
+        for label, text in pages.items():
+            for marker in ("@media print", "#print", "onbeforeprint", "onafterprint",
+                           "beforeprint", "afterprint", "window.print"):
+                self.assertNotIn(marker, text,
+                                 f"{label}: removed print marker {marker!r} still present")
 
     # ------------------------------------------------------------------
     # T21
@@ -512,7 +479,7 @@ class HtmlTests(PrepTestCase):
         self.assertEqual(set(values), expected_values,
                          f"filter option values mismatch: {values!r}")
 
-        # CSS: filtered hides whole section; skip hides whole article; print restores both.
+        # CSS: filtered hides whole section; skip hides whole article.
         css = css_text(dom)
         rules = iter_css_rules(css)
         filtered_none = [
@@ -529,15 +496,6 @@ class HtmlTests(PrepTestCase):
                         f"filtered rule must target section.part.filtered whole part: {filtered_none}")
         self.assertTrue(any("article.skip" in sel.replace(" ", "") for sel, _ in skip_none),
                         f"skip rule must target article.skip: {skip_none}")
-
-        print_restore = [
-            (sel, decl) for sel, decl in _print_rules(css)
-            if ("filtered" in sel or "skip" in sel) and _has_non_none_display(decl)
-        ]
-        self.assertTrue(any("filtered" in sel for sel, _ in print_restore),
-                        "print CSS must restore .filtered display")
-        self.assertTrue(any("skip" in sel for sel, _ in print_restore),
-                        "print CSS must restore .skip display")
 
         # JS filter logic markers.
         scripts = all_scripts_text(dom)
@@ -611,27 +569,43 @@ class HtmlTests(PrepTestCase):
     # T23
     # ------------------------------------------------------------------
     def test_T23_relocated_pages_self_contained_offline(self):
-        """T23: moving root + r1 pages into a Chinese/space directory keeps them fully inline."""
+        """T23: moved root/r1 stay inline offline; Scheme A skips text-part answer image but keeps pure-image answer inline."""
         c = self.new_course("t23 课程 中文 空格", course_name="网络 测试 课程", exam_date="2026-12-20")
-        [pid] = self.add_points([point_spec("离线渲染考点", weight=2)], course=c)
+        pid, pid_pure = self.add_points([
+            point_spec("离线渲染考点", weight=2),
+            point_spec("离线纯图考点", weight=2),
+        ], course=c)
         q_bytes = unique_png_bytes(23)
         a_bytes = unique_jpg_bytes(24)
+        pure_bytes = unique_jpg_bytes(25)
         q_img = write_bytes(self.tmp / "源 题图" / "q_fig.png", q_bytes)
         a_img = write_bytes(self.tmp / "源 作答" / "ans_page.jpg", a_bytes)
+        pure_img = write_bytes(self.tmp / "源 作答" / "pure_page.jpg", pure_bytes)
 
         payload = simple_paper(
             "T23 离线轮",
-            [part("q1.1", [pt_ref(pid, main=True)],
-                  prompt="设问包含公式 $x^2 + y^2$ 与行内代码 `code_x`",
-                  answer="标准答案公式 $z = 1$", rubric="采分点 $k$")],
+            [
+                part("q1.1", [pt_ref(pid, main=True)],
+                     prompt="设问包含公式 $x^2 + y^2$ 与行内代码 `code_x`",
+                     answer="标准答案公式 $z = 1$", rubric="采分点 $k$"),
+                part("q1.2", [pt_ref(pid_pure, main=True)],
+                     prompt="纯图作答小问（无文字作答）",
+                     answer="纯图小问标准答案", rubric="纯图小问采分点"),
+            ],
             stem="题干公式 $a + b$ 说明",
             images=[q_img.as_posix()],
         )
         rid, _, _ = self.draft_and_publish(payload, course=c)
-        self.grade(rid, [gpart("q1.1", [res(pid, "全对")],
-                               answer_text="我的作答 $y$",
-                               answer_refs=[a_img.as_posix()],
-                               analysis_md="解析公式 $w$")], course=c)
+        self.grade(rid, [
+            gpart("q1.1", [res(pid, "全对")],
+                  answer_text="我的作答 $y$",
+                  answer_refs=[a_img.as_posix()],
+                  analysis_md="解析公式 $w$"),
+            gpart("q1.2", [res(pid_pure, "全对")],
+                  answer_text="",
+                  answer_refs=[pure_img.as_posix()],
+                  analysis_md="纯图解析"),
+        ], course=c)
 
         root_src = self.root_page(c)
         view_src = self.view_page(rid, c)
@@ -691,7 +665,18 @@ class HtmlTests(PrepTestCase):
                 # Base64 images decode back to the original bytes.
                 decoded = decoded_images(dom)
                 self.assertIn(q_bytes, decoded, f"{label}: question image bytes missing/not inline")
-                self.assertIn(a_bytes, decoded, f"{label}: answer attachment bytes missing/not inline")
+                # Scheme A: a part with answer_text does not inline its answer_refs images.
+                self.assertNotIn(a_bytes, decoded,
+                                 f"{label}: text-bearing part must not inline its answer image")
+                s11 = find_part_section(dom, "q1.1")
+                self.assertNotIn(a_bytes, decoded_images(s11),
+                                 f"{label}: q1.1 (has answer_text) inlined its answer image")
+                # Pure-image part (answer_text="") still fully inlines its answer image offline.
+                self.assertIn(pure_bytes, decoded,
+                              f"{label}: pure-image answer bytes missing/not inline after relocation")
+                s12 = find_part_section(dom, "q1.2")
+                self.assertIn(pure_bytes, decoded_images(s12),
+                              f"{label}: pure-image answer image not inside q1.2 section")
 
                 # CSS has no external url()/@import.
                 css = css_text(dom)
@@ -713,10 +698,7 @@ class HtmlTests(PrepTestCase):
                 self.assertIn("设问包含公式", raw)
                 self.assertIsNotNone(find_by_id(dom, "filter-select"))
                 self.assertIsNotNone(find_by_id(dom, "switcher"))
-                self.assertIn("@media print", css)
                 self.assertIn("filtered", css)
-                self.assertIn("beforeprint", scripts_all)
-                self.assertIn("afterprint", scripts_all)
 
     # ------------------------------------------------------------------
     # R13
@@ -955,3 +937,194 @@ class HtmlTests(PrepTestCase):
                          "script element count changed between paper and review rendering")
         self.assertEqual(view_scripts, root_scripts,
                          "script element count changed between view and root-review rendering")
+
+    # ------------------------------------------------------------------
+    # R19
+    # ------------------------------------------------------------------
+    def test_R19_overview_popover_all_pages_no_fold_no_leak(self):
+        """R19: overview popover on every root state/history/mistakes page, no <details> folds, no print, zero paper-state leak."""
+        crit_sentinel = "CRIT_SENTINEL_R19_901"
+        ans_sentinel = "ANS_SENTINEL_R19_902"
+        rub_sentinel = "RUB_SENTINEL_R19_903"
+        c = self.new_course("r19")
+        root = self.root_page(c)
+
+        def check_overview(path, label, expect_texts=()):
+            raw = path.read_text(encoding="utf-8")
+            dom = parse_html(raw)
+            self.assertIsNotNone(find_by_id(dom, "overview-btn"),
+                                 f"{label}: #overview-btn missing")
+            panel = find_by_id(dom, "overview-panel")
+            self.assertIsNotNone(panel, f"{label}: #overview-panel missing")
+            self.assertEqual(panel.find_all(tag="details"), [],
+                             f"{label}: #overview-panel must contain zero <details> folds")
+            ptext = panel.visible_text()
+            for want in expect_texts:
+                self.assertIn(want, ptext, f"{label}: overview panel missing {want!r}")
+            self.assertNotIn(crit_sentinel, ptext,
+                             f"{label}: overview panel leaked criteria sentinel")
+            for marker in ("@media print", "#print", "onbeforeprint", "onafterprint"):
+                self.assertNotIn(marker, raw, f"{label}: removed print marker {marker!r} present")
+            self.assertIsNone(find_by_id(dom, "print"), f"{label}: #print control present")
+            css = css_text(dom)
+            print_rules = [(media, sel) for media, sel, _ in iter_css_rules(css)
+                           if "print" in media.lower()]
+            self.assertEqual(print_rules, [], f"{label}: @media print rules present: {print_rules!r}")
+            return raw, dom, panel
+
+        # 1) Root page in 待开练 state (before any point/round).
+        check_overview(root, "root-待开练", ("总进度", "尚未导入考点"))
+
+        # 2) Import points + plan + open clue; then publish a 待批改 paper-state round.
+        p_bad, p_ok = self.add_points([
+            point_spec("R19 待复测考点", chapter="第1章 总览", criteria=f"{crit_sentinel} 验收标准"),
+            point_spec("R19 已过考点", chapter="第1章 总览"),
+        ], course=c)
+        self.course_set({"plan_md": "PLAN_R19 计划正文"}, course=c)
+        clue_ids = self.clue_add([
+            {"content": "CLUE_R19 待确认线索", "chapter": "第1章 总览", "source": "课堂"},
+        ], course=c)
+        self.assertEqual(len(clue_ids), 1)
+        payload = simple_paper("R19 总览轮", [
+            part("q1.1", [pt_ref(p_bad, main=True)], prompt="R19 试卷设问一",
+                 answer=f"ANSWER {ans_sentinel}", rubric=f"RUBRIC {rub_sentinel}"),
+            part("q1.2", [pt_ref(p_ok, main=True)], prompt="R19 试卷设问二",
+                 answer=f"ANSWER {ans_sentinel} B", rubric=f"RUBRIC {rub_sentinel} B"),
+        ])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+
+        # Root page in 待批改 paper state: no criteria/answer/rubric sentinel leak anywhere.
+        raw_paper, dom_paper, panel_paper = check_overview(
+            root, "root-待批改",
+            ("总进度", "分章进度", "复习计划", "待处理线索", "PLAN_R19", "CLUE_R19"),
+        )
+        paper_text = panel_paper.visible_text()
+        for sentinel in (crit_sentinel, ans_sentinel, rub_sentinel):
+            self.assertNotIn(sentinel, paper_text,
+                             f"待批改 overview panel leaked sentinel {sentinel!r}")
+            self.assertNotIn(sentinel, raw_paper,
+                             f"待批改 paper root leaked sentinel {sentinel!r}")
+
+        # 3) Grade -> root 已批改评阅 state, history page views/r1.html, and mistakes page.
+        self.grade(rid, [
+            gpart("q1.1", [res(p_bad, "有错", ["方法"])],
+                  answer_text="R19 作答一", analysis_md="R19 解析一"),
+            gpart("q1.2", [res(p_ok, "全对")],
+                  answer_text="R19 作答二", analysis_md="R19 解析二"),
+        ], course=c)
+        full_overview = ("总进度", "待优先回炉", "分章进度", "复习计划", "待处理线索",
+                         "PLAN_R19", "CLUE_R19", "待复测", "R19 待复测考点")
+        check_overview(root, "root-已批改评阅", full_overview)
+        check_overview(self.view_page(rid, c), "views/r1", full_overview)
+
+        mk = self.ok_json("export", "mistakes", "--html", course=c)
+        self.assertEqual(mk.get("count"), 1, f"expected one mistake item: {mk!r}")
+        mistakes_path = c / "_agent" / "prep" / "views" / "mistakes.html"
+        self.assertTrue(mistakes_path.is_file())
+        check_overview(mistakes_path, "views/mistakes", full_overview)
+
+    # ------------------------------------------------------------------
+    # R20
+    # ------------------------------------------------------------------
+    def test_R20_verdict_card_severity_classes_and_dynamic_header(self):
+        """R20: .assessment severity classes follow priority; neutral is-ok/analysis CSS; dynamic --header-h nav offset."""
+        c = self.new_course("r20")
+        pa, pb = self.add_points([
+            point_spec("R20 考点甲", weight=2),
+            point_spec("R20 考点乙", weight=2),
+        ], course=c)
+        payload = simple_paper("R20 判定轮", [
+            part("q1.1", [pt_ref(pa, main=True)], prompt="单考点全对", answer="A1", rubric="R1"),
+            part("q1.2", [pt_ref(pa, main=True)], prompt="单考点未做", answer="A2", rubric="R2"),
+            part("q1.3", [pt_ref(pa, main=True)], prompt="单考点废题", answer="A3", rubric="R3"),
+            part("q1.4", [pt_ref(pa, main=True)], prompt="单考点非独立", answer="A4", rubric="R4"),
+            part("q1.5", [pt_ref(pa, main=True)], prompt="单考点粗心", answer="A5", rubric="R5"),
+            part("q1.6", [pt_ref(pa, main=True)], prompt="单考点有错", answer="A6", rubric="R6"),
+            part("q1.7", [pt_ref(pa, main=True), pt_ref(pb, main=False)], prompt="多考点全对+粗心",
+                 answer="A7", rubric="R7"),
+            part("q1.8", [pt_ref(pa, main=True), pt_ref(pb, main=False)], prompt="多考点粗心+有错",
+                 answer="A8", rubric="R8"),
+            part("q1.9", [pt_ref(pa, main=True), pt_ref(pb, main=False)], prompt="多考点未做+废题",
+                 answer="A9", rubric="R9"),
+            part("q1.10", [pt_ref(pa, main=True), pt_ref(pb, main=False)], prompt="多考点非独立+全对",
+                 answer="A10", rubric="R10"),
+            part("q1.11", [pt_ref(pa, main=True), pt_ref(pb, main=False)], prompt="多考点废题+非独立",
+                 answer="A11", rubric="R11"),
+            part("q1.12", [pt_ref(pa, main=True), pt_ref(pb, main=False)], prompt="多考点全对+未做",
+                 answer="A12", rubric="R12"),
+        ])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        self.grade(rid, [
+            gpart("q1.1", [res(pa, "全对")]),
+            gpart("q1.2", [res(pa, "未做")]),
+            gpart("q1.3", [res(pa, "废题")]),
+            gpart("q1.4", [res(pa, "非独立")]),
+            gpart("q1.5", [res(pa, "粗心", ["计算"])]),
+            gpart("q1.6", [res(pa, "有错", ["方法"])]),
+            gpart("q1.7", [res(pa, "全对"), res(pb, "粗心", ["审题"])]),
+            gpart("q1.8", [res(pa, "粗心", ["计算"]), res(pb, "有错", ["原理"])]),
+            gpart("q1.9", [res(pa, "未做"), res(pb, "废题")]),
+            gpart("q1.10", [res(pa, "非独立"), res(pb, "全对")]),
+            gpart("q1.11", [res(pa, "废题"), res(pb, "非独立")]),
+            gpart("q1.12", [res(pa, "全对"), res(pb, "未做")]),
+        ], course=c)
+        expected = {
+            "q1.1": "is-ok", "q1.2": "is-skip", "q1.3": "is-void",
+            "q1.4": "is-dep", "q1.5": "is-slip", "q1.6": "is-err",
+            "q1.7": "is-slip", "q1.8": "is-err", "q1.9": "is-void",
+            "q1.10": "is-dep", "q1.11": "is-dep", "q1.12": "is-skip",
+        }
+        severity_classes = {"is-ok", "is-slip", "is-err", "is-dep", "is-void", "is-skip"}
+        for label, path in (("view", self.view_page(rid, c)), ("root", self.root_page(c))):
+            raw = path.read_text(encoding="utf-8")
+            dom = parse_html(raw)
+            for pkey, want in expected.items():
+                with self.subTest(page=label, part=pkey):
+                    sec = find_part_section(dom, pkey)
+                    cards = sec.find_all(cls="assessment")
+                    self.assertEqual(len(cards), 1,
+                                     f"{label} {pkey}: expected exactly one .assessment card")
+                    got = severity_classes & set(cards[0].classes())
+                    self.assertEqual(got, {want},
+                                     f"{label} {pkey}: severity class mismatch; classes={cards[0].classes()}")
+            css = css_text(dom)
+            rules = iter_css_rules(css)
+            # .assessment.is-ok must be neutral gray-white, never the old pale-green #f5faf8.
+            self.assertNotIn("#f5faf8", css.lower(),
+                             f"{label}: old pale-green is-ok colour still present")
+            ok_rules = [decl for _, sel, decl in rules if re.search(r"\.assessment\.is-ok\b", sel)]
+            self.assertTrue(ok_rules, f"{label}: CSS .assessment.is-ok rule missing")
+            bg_vals = []
+            for decl in ok_rules:
+                m = re.search(r"(?:^|[;{\s])background\s*:\s*([^;]+)", decl)
+                if m:
+                    bg_vals.append(m.group(1).strip().lower())
+            self.assertTrue(bg_vals, f"{label}: .assessment.is-ok has no background: {ok_rules!r}")
+            neutral = {"#fafbfc", "#f9fafb", "#f8fafc", "#fafafa", "#fbfbfb", "#fff", "#ffffff"}
+            self.assertTrue(any(v in neutral for v in bg_vals),
+                            f"{label}: .assessment.is-ok background must be neutral gray-white, got {bg_vals}")
+            # .analysis left border is neutral, never hard-coded var(--accent).
+            analysis_rules = [(sel, decl) for _, sel, decl in rules if re.search(r"\.analysis\b", sel)]
+            self.assertTrue(analysis_rules, f"{label}: CSS .analysis rules missing")
+            base_analysis = [decl for sel, decl in analysis_rules
+                             if re.sub(r"\s+", "", sel) == ".analysis"]
+            self.assertTrue(base_analysis, f"{label}: base .analysis rule missing")
+            self.assertRegex(base_analysis[0], r"border-left\s*:",
+                             f"{label}: base .analysis must define a neutral left border")
+            for sel, decl in analysis_rules:
+                compact = re.sub(r"\s+", "", decl).lower()
+                if "border-left" in compact:
+                    self.assertNotIn("var(--accent)", compact,
+                                     f"{label}: .analysis border-left still uses var(--accent): {sel}")
+            # Dynamic header height var + nav sticky offset calc.
+            nav_rules = [decl for _, sel, decl in rules if re.search(r"(^|,)\s*nav\b", sel)]
+            self.assertTrue(nav_rules, f"{label}: CSS nav rules missing")
+            self.assertTrue(
+                any(re.search(r"calc\(\s*var\(--header-h", decl) for decl in nav_rules),
+                f"{label}: nav rule must use calc(var(--header-h...)): {nav_rules!r}")
+            scripts = all_scripts_text(dom)
+            self.assertIn("--header-h", scripts, f"{label}: --header-h JS missing")
+            self.assertRegex(scripts, r"setProperty\(\s*['\"]--header-h['\"]",
+                             f"{label}: JS must set --header-h dynamically")
+            self.assertIn("offsetHeight", scripts, f"{label}: header.offsetHeight missing")
+            self.assertIn("resize", scripts, f"{label}: resize listener for --header-h missing")
