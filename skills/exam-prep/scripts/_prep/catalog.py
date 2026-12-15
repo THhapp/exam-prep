@@ -3,7 +3,8 @@ import json
 import sqlite3
 
 from .derive import derive_all, last_error_for, point_view, recent_questions_for
-from .render import _write_or_raise, fill_template
+from .render import _write_or_raise, fill_template, render_overview_html
+from .reports import post_commit_sync
 from .store import (
     DDL,
     EMPTY_ROOT_HTML,
@@ -37,19 +38,22 @@ def init_course(args):
     name = as_text(args.name, "--name", required=True)
     check_control_chars(name, "name")
     exam_date = parse_exam_date(args.exam_date, "--exam-date") if args.exam_date is not None else None
-    page = fill_template(f"{name} · 待开练", f"{name}　待开练", "", "待开练", "", "", EMPTY_ROOT_HTML)
     paths["assets"].mkdir(parents=True, exist_ok=True)
     paths["views"].mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(paths["db"]))
+    conn.row_factory = sqlite3.Row
     try:
         conn.executescript(DDL)
         conn.execute("PRAGMA user_version = 3")
         conn.execute("INSERT INTO course(id, name, exam_date, updated_at) VALUES (1, ?, ?, ?)",
                      (name, exam_date, now_utc()))
         conn.commit()
+        overview = render_overview_html(conn)
     finally:
         conn.close()
     try:
+        page = fill_template(f"{name} · 待开练", f"{name}　待开练", "", "待开练", "", "", EMPTY_ROOT_HTML,
+                             overview=overview)
         _write_or_raise(paths["root_page"], page, "写入根页")
     except ValueError as exc:
         raise ValueError(f"init 已创建数据库，但{exc}。请执行 `prep round show --html` 重建根页；不要重复运行 init。")
@@ -75,7 +79,7 @@ def cmd_course_show(args):
 def cmd_course_set(args):
     payload = read_payload(args)
     reject_unknown(payload, ("name", "exam_date", "exam_notes", "plan_md", "preferences"), "course set")
-    conn, _ = open_db(args.dir)
+    conn, paths = open_db(args.dir)
     warnings = []
     current = course_dict(conn)
     updates = {}
@@ -116,6 +120,14 @@ def cmd_course_set(args):
     sqlite3_vals = list(updates.values())
     with conn:
         conn.execute(f"UPDATE course SET {cols} WHERE id = 1", sqlite3_vals)
+    points_meta_changed = (
+        ("name" in updates and updates["name"] != current["name"])
+        or ("exam_date" in updates and updates["exam_date"] != current["exam_date"]))
+    has_valid_points = conn.execute("SELECT 1 FROM points WHERE status = '有效' LIMIT 1").fetchone() is not None
+    summary = f"课程已更新（字段：{', '.join(k for k in updates if k != 'updated_at')}）"
+    post_commit_sync(conn, paths, "course set", summary,
+                     points=points_meta_changed and (paths["points_md"].exists() or has_valid_points),
+                     plan=True, root=True, no_retry_hint="不要重复提交")
     result = {"course": course_dict(conn)}
     if warnings:
         result["warnings"] = warnings
@@ -168,7 +180,7 @@ def cmd_point_import(args):
         row = _point_fields(item, where, POINT_IMPORT_DEFAULTS, required=("chapter", "name"))
         _scan_point_warnings(row, where, warnings)
         rows.append(row)
-    with db_session(args.dir) as (conn, _):
+    with db_session(args.dir) as (conn, paths):
         with conn:
             for row in rows:
                 cur = conn.execute(
@@ -177,6 +189,10 @@ def cmd_point_import(args):
                     (row["chapter"], row["code"], row["name"], row["criteria"], row["scope"], row["weight"],
                      row["scope_note"], row["source"], now))
                 ids.append(cur.lastrowid)
+        summary = (f"已导入 {len(ids)} 个考点（p{ids[0]}..p{ids[-1]}）" if len(ids) > 1
+                   else f"已导入考点 p{ids[0]}")
+        post_commit_sync(conn, paths, "point import", summary, points=True, root=True,
+                         no_retry_hint="不要重复执行 point import（可用 `prep point list` 核对已提交 ID）")
     print(json.dumps({"imported": ids, "warnings": warnings}, ensure_ascii=False))
     return 0
 
@@ -237,7 +253,7 @@ def cmd_point_update(args):
     data = read_payload(args)
     if not isinstance(data, list) or not data:
         raise ValueError("point update 输入必须为非空 JSON 数组")
-    conn, _ = open_db(args.dir)
+    conn, paths = open_db(args.dir)
     derived_before = derive_all(conn)
     refs = active_round_refs(conn)
     warnings = []
@@ -301,6 +317,8 @@ def cmd_point_update(args):
             changes["preliminary_to_passed"].append(pid)
         else:
             changes["other"].append({"id": pid, "from": old_state, "to": new_state})
+    post_commit_sync(conn, paths, "point update", f"已更新 {len(plans)} 个考点",
+                     points=True, root=True, no_retry_hint="不要重复提交")
     print(json.dumps({"updated": len(plans), "warnings": warnings, "state_changes": changes}, ensure_ascii=False))
     return 0
 
@@ -310,7 +328,7 @@ def cmd_point_split(args):
     data = read_payload(args)
     if not isinstance(data, list) or len(data) < 2:
         raise ValueError("point split 输入必须为至少 2 个子点的 JSON 数组")
-    conn, _ = open_db(args.dir)
+    conn, paths = open_db(args.dir)
     parent = conn.execute("SELECT * FROM points WHERE id = ?", (pid,)).fetchone()
     if parent is None:
         raise ValueError(f"考点 p{pid} 不存在")
@@ -343,6 +361,9 @@ def cmd_point_split(args):
                  child["scope_note"], child["source"], pid, now))
             new_ids.append(cur.lastrowid)
         conn.execute("UPDATE points SET status = '已拆分' WHERE id = ?", (pid,))
+    post_commit_sync(conn, paths, "point split",
+                     f"p{pid} 已拆分为 {', '.join('p' + str(i) for i in new_ids)}",
+                     points=True, plan=bool(affected), root=True, no_retry_hint="不要重复执行 point split")
     result = {"parent_id": pid, "children": new_ids, "affected_clues": affected, "parent_active_causes": parent_causes}
     if warnings:
         result["warnings"] = warnings
@@ -352,7 +373,7 @@ def cmd_point_split(args):
 
 def cmd_point_delete(args):
     pid = parse_id(args.id, "考点 ID")
-    conn, _ = open_db(args.dir)
+    conn, paths = open_db(args.dir)
     if conn.execute("SELECT 1 FROM points WHERE id = ?", (pid,)).fetchone() is None:
         raise ValueError(f"考点 p{pid} 不存在")
     if conn.execute("SELECT 1 FROM grades WHERE point_id = ? LIMIT 1", (pid,)).fetchone():
@@ -366,6 +387,8 @@ def cmd_point_delete(args):
             raise ValueError(f"考点 p{pid} 已被轮次 r{r['id']} 的卷面引用，禁止删除")
     with conn:
         conn.execute("DELETE FROM points WHERE id = ?", (pid,))
+    post_commit_sync(conn, paths, "point delete", f"已删除考点 p{pid}",
+                     points=True, root=True, no_retry_hint="不要重复执行 point delete")
     print(json.dumps({"deleted": pid}, ensure_ascii=False))
     return 0
 
@@ -374,7 +397,7 @@ def cmd_clue_add(args):
     data = read_payload(args)
     if not isinstance(data, list) or not data:
         raise ValueError("clue add 输入必须为非空 JSON 数组")
-    conn, _ = open_db(args.dir)
+    conn, paths = open_db(args.dir)
     now = now_utc()
     rows, warnings = [], []
     for i, item in enumerate(data):
@@ -400,6 +423,9 @@ def cmd_clue_add(args):
                 "INSERT INTO clues(point_id, chapter, content, source, resolved, resolution, created_at) "
                 "VALUES (?, ?, ?, ?, 0, '', ?)", row)
             ids.append(cur.lastrowid)
+    post_commit_sync(conn, paths, "clue add", f"已新增线索 {', '.join('c' + str(i) for i in ids)}",
+                     plan=True, root=True,
+                     no_retry_hint="不要重复执行 clue add（可用 `prep clue list` 核对已提交 ID）")
     result = {"added": ids}
     if warnings:
         result["warnings"] = warnings
@@ -427,7 +453,7 @@ def cmd_clue_resolve(args):
     data = read_payload(args)
     if not isinstance(data, list) or not data:
         raise ValueError("clue resolve 输入必须为非空 JSON 数组")
-    conn, _ = open_db(args.dir)
+    conn, paths = open_db(args.dir)
     seen, plans = set(), []
     for i, item in enumerate(data):
         where = f"[{i}]"
@@ -448,5 +474,8 @@ def cmd_clue_resolve(args):
     with conn:
         for cid, resolution in plans:
             conn.execute("UPDATE clues SET resolved = 1, resolution = ? WHERE id = ?", (resolution, cid))
+    post_commit_sync(conn, paths, "clue resolve",
+                     f"已关闭线索 {', '.join('c' + str(cid) for cid, _ in plans)}",
+                     plan=True, root=True, no_retry_hint="不要重复执行 clue resolve")
     print(json.dumps({"resolved": [cid for cid, _ in plans]}, ensure_ascii=False))
     return 0

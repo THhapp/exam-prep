@@ -22,7 +22,7 @@ description: >-
 ## 数据与文件边界
 
 - 账本、状态计算与页面渲染一律经 `prep.py`；做长尾统计时可只读查询 `prep.db`，严禁绕过 `prep.py` 直接写库。
-- `raw/` 严格只读；`<COURSE_DIR>` 根目录只保留由 `prep.py` 维护的唯一 `练习.html`，其他文件写到学习者点名的路径或约定目录。临时验算脚本一律落 `<系统临时目录>/exam-prep/<course>/`（Windows 为 `%TEMP%`）。
+- 程序自动维护根目录文件：`练习.html` 随 `prep init` 立即生成；`考点.md` 在首次 `prep point import` 后生成；`计划.md` 在首次 `prep course set` / `prep clue add` 写入考情、计划、偏好或线索后生成（全空时不创建）。学习者可随时要求在根目录或指定路径另生成自定义复习笔记（如速查表、考点回顾、易错点等），未经学习者要求绝不向根目录散落过程性草稿。`raw/` 严格只读，临时验算脚本落 `<系统临时目录>/exam-prep/<course>/`（Windows 为 `%TEMP%`）。
 - 与学习者沟通统一用直白汉语：考点、第 N 轮、错因；状态说成「未测 / 待复测 / 初步过 / 已过」对应「还没测 / 需再练 / 接近达标 / 已达标」。内部程序术语留在内部。
 
 ## 证据与偏好
@@ -35,9 +35,11 @@ description: >-
 
 每次接手先执行 `prep status`，按返回值分流：
 
-- 返回未初始化（`--json` 中 `initialized: false`）→ 进入阶段 1 建库。
+- 返回未初始化（`--json` 中 `initialized: false`）→ 进入阶段 1 建库；先按 `references/scope-and-plan.md` 输出情报现状卡并停笔，收到学习者回复前不 `prep init`、不导入考点、不出题。
 - 存在 `待批改` 轮次 → 从 `active_round.id` 用 `prep round show <id> --for-grade` 取回冻结卷面，按学习者意图仅重述公开题面（不泄露标答）或收卷批改；已有待批改卷时不直接发布第二份。
 - 队列或线索截断、按章筛选时补读 `prep status --json`（按章加 `--chapter "<完整章名>"`）；只补考情、偏好或计划时读 `prep course show --json`。
+
+建库与计划完成后，先与学习者确认范围、考点与计划，再按学习者明确指令开练；遇到范围边界、节奏或题量不明确时，先用 2–4 句带默认建议的短问确认，再动手推进。
 
 ## 阶段路由
 
@@ -50,7 +52,7 @@ description: >-
 | 收卷、批改、争议改判 | [references/grading.md](references/grading.md) | `prep guide grade` |
 | 考后复盘 | [references/post-exam-review.md](references/post-exam-review.md) | `prep status --json` |
 
-## 8 入口速查
+## 9 入口速查
 
 | 入口 | 常用写法与职责 |
 | --- | --- |
@@ -61,6 +63,7 @@ description: >-
 | `clue` | `prep clue` 下辖 `add` / `list` / `resolve`：可追踪线索 |
 | `round` | `prep round` 下辖 `draft` / `update` / `publish` / `grade` / `show` / `list` / `delete`（仅撤草稿/待批改）：练习轮次 |
 | `status` | `prep status [--chapter <c>] [--json]`：进度、队列、线索、活跃轮 |
+| `sync` | `prep sync [--all-views]`：只读重建 `练习.html`、`考点.md`、`计划.md`（加 `--all-views` 同时重建全部历史页） |
 | `export` | `prep export` 下辖 `points` / `plan` / `feedback` / `mistakes`：导出材料 |
 
-参数细节与载荷结构一律走 `prep guide <phase>`。报错明确已建库或已提交时，排除页面写入障碍后只修页面：初始化、发布、删除用 `prep round show --html`，批改或改判用 `prep round show <id> --html`，并用 `prep status --json` 核对当前轮；未提交的校验错误按提示修正输入。
+参数细节与载荷结构一律走 `prep guide <phase>`。报错明确已建库或已提交时，绝不重复提交写命令，排除占用后按报错提示只重建派生文件：页面重建用 `prep round show --html`（初始化/发布/删卷）或 `prep round show <id> --html`（批改/改判），`考点.md` / `计划.md` 或整套派生文件重建用 `prep sync`，并用 `prep status --json` 核对当前轮；未提交的校验错误按提示修正输入。

@@ -2,6 +2,7 @@
 import json
 
 from .render import _write_or_raise, render_root_html, render_round_html, write_page
+from .reports import sync_points_md
 from .store import (
     ABILITY,
     CAUSES,
@@ -584,15 +585,35 @@ def cmd_round_grade(args):
             paper = json.loads(row["paper_json"])
             graded_parts = submit_grade(conn, paths, row, paper, parts_in, warnings, created)
         action = f"round grade r{rid}"
+        page_failures = []
         try:
             write_page(paths["views"] / f"r{rid}.html", render_round_html(conn, paths, rid))
         except (OSError, ValueError) as exc:
-            raise _page_failure(action, exc, rid)
+            page_failures.append(f"views/r{rid}.html：{exc}")
         root_updated = False
         root = pick_root_round(conn)
         if root is not None and root["id"] == rid:
-            refresh_root(conn, paths, action, round_id=rid)
-            root_updated = True
+            try:
+                write_page(paths["root_page"], render_root_html(conn, paths))
+                root_updated = True
+            except (OSError, ValueError) as exc:
+                page_failures.append(f"练习.html：{exc}")
+        md_failure = None
+        try:
+            sync_points_md(conn, paths)
+        except (OSError, ValueError) as exc:
+            md_failure = str(exc)
+        if page_failures or md_failure:
+            page_detail = "；".join(page_failures)
+            if page_failures and md_failure:
+                all_detail = f"{page_detail}；考点.md：{md_failure}"
+                raise PageError(f"{action} 数据库已提交，但页面与 考点.md 写入失败（{all_detail}）；"
+                                f"请解除占用后运行 `prep round show {rid} --html` 与 `prep sync` 重建，不要重复批改")
+            if page_failures:
+                raise PageError(f"{action} 数据库已提交，但页面写入失败（{page_detail}）；"
+                                f"请解除占用后运行 `prep round show {rid} --html` 重建页面，不要重复批改")
+            raise PageError(f"{action} 数据库已提交（页面已更新），但 考点.md 同步失败（{md_failure}）；"
+                            "请解除占用后运行 `prep sync` 重建派生文件，不要重复批改")
     print(json.dumps({"round_id": rid, "state": "已批改", "graded_parts": graded_parts,
                       "view_page": f"_agent/prep/views/r{rid}.html", "root_updated": root_updated,
                       "warnings": warnings}, ensure_ascii=False))

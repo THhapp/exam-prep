@@ -1,13 +1,26 @@
-"""exam-prep v0.3 模块化引擎·进度状态与导出命令。"""
+"""exam-prep v0.3 模块化引擎·进度状态、人读层 Markdown 同步与导出命令。"""
+import contextlib
 import json
+import os
+import re
 import sys
+import tempfile
 from pathlib import Path
 
 from .derive import derive_all, point_view
-from .render import fmt_time, order_part_rows, render_mistakes_html, write_page
+from .render import (
+    fmt_time,
+    order_part_rows,
+    render_mistakes_html,
+    render_root_html,
+    render_round_html,
+    write_page,
+)
 from .store import (
+    PageError,
     clue_view,
     course_dict,
+    db_session,
     load_round_rows,
     open_db,
     parse_id,
@@ -15,6 +28,208 @@ from .store import (
     prep_paths,
     round_view,
 )
+
+
+def write_text_atomic(path, text):
+    """UTF-8 同目录临时文件 + os.replace 原子写（失败清理临时文件，不吞异常）。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".prep-tmp-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, str(path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _one_line(text):
+    return re.sub(r"\s+", " ", re.sub("[\r\n\u2028\u2029]+", " ", "" if text is None else str(text))).strip()
+
+
+_ATX_HEADING = re.compile(r"^(#{1,6})(\s+.*)$")
+
+
+def _shift_headings(md, delta=2):
+    """将 Markdown 中的 ATX 标题整体降级 delta 级（上限 ######），跳过 fenced code block。"""
+    out, fence = [], None
+    for line in str(md).splitlines():
+        stripped = line.lstrip()
+        if fence is not None:
+            out.append(line)
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence = stripped[:3]
+            out.append(line)
+            continue
+        m = _ATX_HEADING.match(line)
+        if m:
+            level = min(len(m.group(1)) + delta, 6)
+            line = "#" * level + m.group(2)
+        out.append(line)
+    return "\n".join(out)
+
+
+def _md_point_label(pd):
+    code = _one_line(pd["code"])
+    name = _one_line(pd["name"])
+    return f"{code} {name}" if code else name
+
+
+def render_points_md(conn):
+    """生成 <课程_dir>/考点.md 文本：无宽表、Obsidian 友好清单。"""
+    course = course_dict(conn)
+    derived = derive_all(conn)
+    lines = [f"# {_one_line(course['name'])} · 考点", ""]
+    valid = [(pd, d) for pd, d in derived.values() if pd["status"] == "有效"]
+    if not valid:
+        lines.append("（当前库内尚无有效考点，请先运行 `prep point import` 导入考点；导入后本文件会自动更新。）")
+        return "\n".join(lines) + "\n"
+    in_scope_all = [(pd, d) for pd, d in valid if pd["scope"] == "考内"]
+    counts = {"已过": 0, "初步过": 0, "待复测": 0, "未测": 0}
+    for pd, d in in_scope_all:
+        counts[d["state"]] = counts.get(d["state"], 0) + 1
+    stats = (f"> 考内总计 {len(in_scope_all)} · 已过 {counts['已过']} · 初步过 {counts['初步过']} · "
+             f"待复测 {counts['待复测']} · 未测 {counts['未测']}")
+    if course.get("exam_date"):
+        stats += f" · 目标考试日：{course['exam_date']}"
+    lines += [stats, ""]
+    chapters = {}
+    for pd, d in valid:
+        chapters.setdefault(_one_line(pd["chapter"]), []).append((pd, d))
+    for ch, items in chapters.items():
+        in_scope = [(pd, d) for pd, d in items if pd["scope"] == "考内"]
+        passed = sum(1 for _, d in in_scope if d["state"] == "已过")
+        lines += [f"## {ch}（已过 {passed} / 考内 {len(in_scope)}）", ""]
+        for pd, d in in_scope:
+            label = _md_point_label(pd)
+            if d["state"] == "已过":
+                lines.append(f"- [x] **{label}** · 已过 · 权重 {pd['weight']}")
+            else:
+                notes = []
+                if d["active_causes"]:
+                    notes.append("错因：" + "、".join(d["active_causes"]))
+                if d["preliminary_reasons"]:
+                    notes.append("、".join(d["preliminary_reasons"]))
+                note = f"（{'；'.join(notes)}）" if notes else ""
+                tail = "· 权重" if note else " · 权重"
+                lines.append(f"- [ ] **{label}** · {d['state']}{note}{tail} {pd['weight']}")
+            criteria = _one_line(pd["criteria"])
+            if criteria:
+                lines.append(f"  > {criteria}")
+        for pd, d in items:
+            if pd["scope"] in ("不考", "了解"):
+                label = _md_point_label(pd)
+                scope_note = _one_line(pd["scope_note"])
+                note = f"（{scope_note}）" if scope_note else ""
+                lines.append(f"- [ ] ~~**{label}**~~ · {pd['scope']}{note}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_plan_md(conn):
+    """生成 <课程_dir>/计划.md 文本。"""
+    course = course_dict(conn)
+    clues = [clue_view(r) for r in conn.execute("SELECT * FROM clues WHERE resolved = 0 ORDER BY id")]
+    lines = [f"# {_one_line(course['name'])} · 计划与考情"]
+    if course.get("exam_date"):
+        lines += ["", f"> 目标考试日：{course['exam_date']}"]
+    lines.append("")
+    if course["plan_md"].strip():
+        lines += ["## 复习计划", "", _shift_headings(course["plan_md"].strip(), 2), ""]
+    if course["exam_notes"].strip():
+        lines += ["## 考情与口径", "", _shift_headings(course["exam_notes"].strip(), 2), ""]
+    if course["preferences"]:
+        lines += ["## 练习偏好", ""]
+        lines += [f"- {_one_line(pref)}" for pref in course["preferences"]]
+        lines.append("")
+    if clues:
+        lines += ["## 待处理线索", ""]
+        for c in clues:
+            chapter = _one_line(c["chapter"])
+            prefix = f"[{chapter}] " if chapter else ""
+            source = _one_line(c["source"])
+            suffix = f"（来源：{source}）" if source else ""
+            lines.append(f"- {prefix}{_one_line(c['content'])}{suffix}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def sync_points_md(conn, paths):
+    write_text_atomic(paths["points_md"], render_points_md(conn))
+
+
+def sync_plan_md(conn, paths):
+    course = course_dict(conn)
+    clues = [clue_view(r) for r in conn.execute("SELECT * FROM clues WHERE resolved = 0 ORDER BY id")]
+    has_content = bool(course["plan_md"].strip() or course["exam_notes"].strip()
+                       or course["preferences"] or clues)
+    target = paths["plan_md"]
+    if not has_content and not Path(target).exists():
+        return False
+    write_text_atomic(target, render_plan_md(conn))
+    return True
+
+
+def refresh_root_if_exists(conn, paths):
+    if not Path(paths["root_page"]).exists():
+        return False
+    write_page(paths["root_page"], render_root_html(conn, paths))
+    return True
+
+
+def post_commit_sync(conn, paths, action, committed_summary, *, points=False, plan=False, root=True,
+                     no_retry_hint="不要重复提交"):
+    """数据库提交后的派生文件同步：各目标独立尝试，任一失败不阻断其余；全部尝试后统一抛出 PageError。"""
+    failures = []
+    if points:
+        try:
+            sync_points_md(conn, paths)
+        except (OSError, ValueError) as exc:
+            failures.append(("考点.md", str(exc)))
+    if plan:
+        try:
+            sync_plan_md(conn, paths)
+        except (OSError, ValueError) as exc:
+            failures.append(("计划.md", str(exc)))
+    if root:
+        try:
+            refresh_root_if_exists(conn, paths)
+        except (OSError, ValueError) as exc:
+            failures.append(("练习.html", str(exc)))
+    if failures:
+        detail = "；".join(f"{name}：{msg}" for name, msg in failures)
+        raise PageError(f"{action} 数据库已提交（{committed_summary}），但派生文件同步失败（{detail}）；"
+                        f"请解除占用后运行 `prep sync` 重建派生文件，{no_retry_hint}")
+
+
+def cmd_sync(args):
+    """只读 DB，按库内状态重建全部派生文件：考点.md / 计划.md / 根页，可选全部历史视图与错题本。"""
+    with db_session(args.dir) as (conn, paths):
+        has_valid = conn.execute("SELECT 1 FROM points WHERE status = '有效' LIMIT 1").fetchone() is not None
+        points_synced = False
+        if has_valid or Path(paths["points_md"]).exists():
+            sync_points_md(conn, paths)
+            points_synced = True
+        plan_synced = sync_plan_md(conn, paths)
+        write_page(paths["root_page"], render_root_html(conn, paths))
+        rebuilt_views = []
+        if getattr(args, "all_views", False):
+            for row in conn.execute("SELECT id FROM rounds WHERE state = '已批改' ORDER BY id").fetchall():
+                rid = row["id"]
+                write_page(paths["views"] / f"r{rid}.html", render_round_html(conn, paths, rid))
+                rebuilt_views.append(rid)
+            mistakes_path = paths["views"] / "mistakes.html"
+            if mistakes_path.exists():
+                items = collect_mistakes(conn, include_all=False)
+                write_page(mistakes_path, render_mistakes_html(conn, paths, items))
+    print(json.dumps({"root_page": "练习.html", "points_md": points_synced, "plan_md": plan_synced,
+                      "views": rebuilt_views}, ensure_ascii=False))
+    return 0
 
 
 def cmd_status(args):
@@ -107,27 +322,97 @@ def cmd_status(args):
     return 0
 
 
+def _norm_path(p):
+    resolved = os.path.realpath(os.path.abspath(str(p)))
+    low = resolved.lower()
+    if low.startswith("\\\\?\\unc\\"):
+        resolved = "\\\\" + resolved[8:]
+    elif low.startswith("\\\\?\\"):
+        resolved = resolved[4:]
+    return os.path.normcase(resolved)
+
+
+def _is_drive_part(part):
+    return len(part) == 2 and part[0].isalpha() and part[1] == ":"
+
+
 def guard_out_path(course_root, out_arg):
+    raw_out = str(out_arg)
+    raw_slash = raw_out.replace("\\", "/")
+    if raw_slash.startswith("//?/") or raw_slash.startswith("//./"):
+        raise ValueError(f"--out 目标 {out_arg} 使用设备/扩展路径前缀，属于受保护路径边界限制，已拒绝")
+    for idx, part in enumerate(raw_slash.split("/")):
+        if not part:
+            continue
+        drive = _is_drive_part(part)
+        if ":" in part and not (idx == 0 and drive):
+            raise ValueError(f"--out 目标 {out_arg} 含盘符/备用数据流写法，属于受保护路径边界限制，已拒绝")
+        if part not in (".", "..") and not drive and (part.endswith(".") or part != part.rstrip()):
+            raise ValueError(f"--out 目标 {out_arg} 含 Windows 尾点/尾空白组件，属于受保护路径边界限制，已拒绝")
+
     target = Path(out_arg)
     if not target.is_absolute():
         target = Path.cwd() / target
-    target = target.resolve()
-    root = Path(course_root).resolve()
+    norm_root = _norm_path(course_root)
+    norm_target = _norm_path(target)
+    protected_hit = False
     try:
-        rel = target.relative_to(root)
+        same_tree = os.path.commonpath([norm_root, norm_target]) == norm_root
     except ValueError:
-        rel = None
-    if rel is not None:
-        parts = [p.lower() for p in rel.parts]
-        forbidden = (
-            (bool(parts) and parts[0] == "raw")
-            or parts == ["练习.html"]
-            or parts == ["_agent", "prep", "prep.db"]
-            or (len(parts) >= 3 and parts[:2] == ["_agent", "prep"] and parts[2] in ("assets", "views"))
-        )
-        if forbidden:
-            raise ValueError(f"--out 目标 {out_arg} 指向受保护路径（raw/、练习.html、prep.db、assets/、views/），已拒绝")
-    return target
+        same_tree = False
+    if same_tree:
+        rel_parts = [p.lower() for p in Path(os.path.relpath(norm_target, norm_root)).parts]
+        if rel_parts and (
+            rel_parts[0] == "raw"
+            or rel_parts in (["练习.html"], ["考点.md"], ["计划.md"])
+            or (len(rel_parts) >= 3 and rel_parts[:2] == ["_agent", "prep"]
+                and (rel_parts[2] in ("assets", "views") or rel_parts[2].startswith("prep.db")))
+        ):
+            protected_hit = True
+
+    root = Path(course_root)
+    prep_dir = root / "_agent" / "prep"
+    protected_files = [
+        root / "练习.html", root / "考点.md", root / "计划.md",
+        prep_dir / "prep.db", prep_dir / "prep.db-wal", prep_dir / "prep.db-shm", prep_dir / "prep.db-journal",
+    ]
+    if target.exists():
+        for p in protected_files:
+            if p.exists():
+                try:
+                    if os.path.samefile(target, p):
+                        protected_hit = True
+                        break
+                except OSError:
+                    pass
+    cur = target.parent
+    while not cur.exists() and cur.parent != cur:
+        cur = cur.parent
+    if cur.exists():
+        protected_dirs = [root / "raw", prep_dir / "assets", prep_dir / "views"]
+        chain = []
+        while True:
+            chain.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        for d in protected_dirs:
+            if not d.exists():
+                continue
+            for anc in chain:
+                try:
+                    if os.path.samefile(anc, d):
+                        protected_hit = True
+                        break
+                except OSError:
+                    pass
+            if protected_hit:
+                break
+
+    if protected_hit:
+        raise ValueError(f"--out 目标 {out_arg} 指向受保护路径（raw/、练习.html、考点.md、计划.md、"
+                         "prep.db、assets/、views/），已拒绝")
+    return target.resolve()
 
 
 def output_text(text, out_arg, paths):
