@@ -9,6 +9,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .derive import derive_all
 from .store import (
     EMPTY_ROOT_HTML,
     FILTER_OPTIONS,
@@ -16,6 +17,7 @@ from .store import (
     MIME,
     R_CLASS,
     TEMPLATE_PATH,
+    clue_view,
     course_dict,
     load_round_rows,
     now_utc,
@@ -379,6 +381,80 @@ def fmt_time(ts):
     return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
+def render_overview_html(conn):
+    """右上角总览浮层：只展示进度/状态/计划/线索，绝不包含 criteria、原题、标答或采分点。"""
+    course = course_dict(conn)
+    derived = derive_all(conn)
+    active = [(pd, d) for pd, d in derived.values() if pd["status"] == "有效" and pd["scope"] == "考内"]
+    counts = {"已过": 0, "初步过": 0, "待复测": 0, "未测": 0}
+    chapters = {}
+    for pd, d in active:
+        state = d["state"]
+        counts[state] = counts.get(state, 0) + 1
+        ch = chapters.setdefault(pd["chapter"], {"chapter": pd["chapter"], "passed": 0, "total": 0, "retest": 0})
+        ch["total"] += 1
+        if state == "已过":
+            ch["passed"] += 1
+        elif state == "待复测":
+            ch["retest"] += 1
+    total = len(active)
+    passed = counts["已过"]
+
+    out = ['<div class="ov">']
+    out.append('<div class="ov-sec"><div class="ov-h">总进度</div>'
+               f'<div class="ov-progress-line"><strong>已过 {passed} / 考内 {total}</strong>'
+               f'<span>初步过 {counts["初步过"]} · 待复测 {counts["待复测"]} · 未测 {counts["未测"]}</span></div>')
+    if total:
+        pct = f"{passed / total * 100:.1f}%"
+        out.append(f'<div class="ov-bar" role="progressbar" aria-valuemin="0" aria-valuemax="{total}" '
+                   f'aria-valuenow="{passed}"><span style="width:{pct}"></span></div>')
+    else:
+        out.append('<div class="ov-empty">尚未导入考点</div>')
+    out.append('</div>')
+
+    priority = [(pd, d) for pd, d in active if d["state"] in ("待复测", "初步过")]
+
+    def sort_key(item):
+        pd, d = item
+        seq = d["last_activity_seq"]
+        return (0 if d["state"] == "待复测" else 1, -pd["weight"], -d["rounds_since_activity"],
+                (seq is not None, seq or 0), pd["id"])
+
+    priority.sort(key=sort_key)
+    if priority:
+        out.append('<div class="ov-sec"><div class="ov-h">待优先回炉</div>')
+        for pd, d in priority[:5]:
+            label = " ".join(f"{pd['code']} {pd['name']}".split()) if pd["code"] else " ".join(pd["name"].split())
+            badge_cls = "is-retest" if d["state"] == "待复测" else "is-prelim"
+            out.append(f'<div class="ov-item"><span class="ov-name">{esc(label)}</span>'
+                       f'<span class="ov-badge {badge_cls}">{esc(d["state"])}</span></div>')
+        out.append('</div>')
+
+    if chapters:
+        out.append('<div class="ov-sec"><div class="ov-h">分章进度</div>')
+        for ch in chapters.values():
+            retest = f'<span class="ov-retest">{ch["retest"]} 待复测</span>' if ch["retest"] else ""
+            out.append(f'<div class="ov-chapter"><span class="ov-ch-name">{esc(ch["chapter"])}</span>'
+                       f'<span class="ov-ch-num">{ch["passed"]}/{ch["total"]}{retest}</span></div>')
+        out.append('</div>')
+
+    if course["plan_md"].strip():
+        out.append('<div class="ov-sec"><div class="ov-h">复习计划</div>'
+                   f'<div class="ov-plan rich">{rich(course["plan_md"])}</div></div>')
+
+    clues = [clue_view(r) for r in conn.execute("SELECT * FROM clues WHERE resolved = 0 ORDER BY id")]
+    if clues:
+        out.append('<div class="ov-sec"><div class="ov-h">待处理线索</div><ul class="ov-clues">')
+        for c in clues:
+            ch_txt = f'<span class="ov-clue-ch">[{esc(c["chapter"])}]</span> ' if c["chapter"].strip() else ""
+            src_txt = f'<span class="ov-clue-src">（来源：{esc(c["source"])}）</span>' if c["source"].strip() else ""
+            out.append(f'<li>{ch_txt}{esc(c["content"])}{src_txt}</li>')
+        out.append('</ul></div>')
+
+    out.append('</div>')
+    return "".join(out)
+
+
 def controls_html(mode):
     opts = '<option value="">全部小问</option>' + "".join(
         f'<option value="{esc(tok)}">{esc(label)}</option>' for tok, label in FILTER_OPTIONS)
@@ -390,15 +466,17 @@ def controls_html(mode):
     return ""
 
 
-def fill_template(title, heading, time_text, mode, controls, nav, content):
+def fill_template(title, heading, time_text, mode, controls, nav, content, overview=""):
     try:
         tpl = TEMPLATE_PATH.read_text(encoding="utf-8")
         katex = KATEX_PATH.read_text(encoding="utf-8")
     except OSError as exc:
         raise ValueError(f"无法读取页面模板或 KaTeX：{exc}")
     reps = {"@@title@@": esc(title), "@@heading@@": esc(heading), "@@time@@": esc(time_text), "@@mode@@": esc(mode),
-            "@@controls@@": controls, "@@nav@@": nav, "@@math@@": "<script>" + katex + "</script>", "@@content@@": content}
-    return re.sub(r"@@(title|heading|time|mode|controls|nav|math|content)@@", lambda m: reps[m.group(0)], tpl)
+            "@@controls@@": controls, "@@nav@@": nav, "@@overview@@": overview,
+            "@@math@@": "<script>" + katex + "</script>", "@@content@@": content}
+    return re.sub(r"@@(title|heading|time|mode|controls|nav|overview|math|content)@@",
+                  lambda m: reps[m.group(0)], tpl)
 
 
 def write_page(path, text):
@@ -429,6 +507,10 @@ def order_part_rows(part, rows):
     return ordered + [r for r in rows if r["point_id"] not in seen]
 
 
+ASSESSMENT_SEVERITY = (("有错", "is-err"), ("粗心", "is-slip"), ("非独立", "is-dep"),
+                       ("废题", "is-void"), ("未做", "is-skip"), ("全对", "is-ok"))
+
+
 def render_assessment(paths, pmap, part, rows):
     verdicts = []
     for r in rows:
@@ -436,14 +518,20 @@ def render_assessment(paths, pmap, part, rows):
         tags = "".join(f'<span class="cause-tag">错因：{esc(c)}</span>' for c in r["causes"])
         verdicts.append(f'<span class="verdict {R_CLASS[r["result"]]}"><span class="v-point">{esc(name)}</span>'
                         f'<span class="badge">{esc(r["result"])}</span>{tags}</span>')
+    results = {r["result"] for r in rows}
+    severity = next((cls for res, cls in ASSESSMENT_SEVERITY if res in results), "is-ok")
     sample = rows[0]
-    refs_html = "".join(figure_button(paths, fn, f"答卷 {k + 1}") for k, fn in enumerate(sample["answer_refs"]))
+    refs_html = ""
+    if not sample["answer_text"].strip() and sample["answer_refs"]:
+        refs_html = "".join(figure_button(paths, fn, f"答卷 {k + 1}")
+                            for k, fn in enumerate(sample["answer_refs"]))
     corr = part.get("correction") or {}
     eff_answer = corr.get("answer", part.get("answer", ""))
     eff_rubric = corr.get("rubric", part.get("rubric", ""))
     erratum = f'<div class="erratum">勘误：{esc(corr["erratum"])}</div>' if corr.get("erratum") else ""
     rubric_html = f'<div class="rich"><p><strong>采分点：</strong></p>{rich(eff_rubric)}</div>' if eff_rubric.strip() else ""
-    return ('<div class="assessment"><div class="verdicts">' + "".join(verdicts) + '</div><div class="pair">'
+    return (f'<div class="assessment {severity}"><div class="verdicts">' + "".join(verdicts)
+            + '</div><div class="pair">'
             f'<div><small>你的作答</small><div class="rich">{rich(sample["answer_text"])}</div>{refs_html}</div>'
             f'<div><small>标准答案</small>{erratum}<div class="rich">{rich_fold_answer(eff_answer)}</div>{rubric_html}</div>'
             '</div>'
@@ -494,7 +582,8 @@ def render_round_page(conn, paths, row, review=False):
     ts = row["graded_at"] or row["published_at"] if review else row["published_at"]
     return fill_template(f"{course['name']} · 第 {row['id']} 轮",
                          f"{course['name']}　第 {row['id']} 轮：{row['title']}",
-                         fmt_time(ts), mode, controls_html(mode), nav, content)
+                         fmt_time(ts), mode, controls_html(mode), nav, content,
+                         overview=render_overview_html(conn))
 
 
 def render_root_html(conn, paths):
@@ -502,7 +591,7 @@ def render_root_html(conn, paths):
     root = pick_root_round(conn)
     if root is None:
         return fill_template(f"{course['name']} · 待开练", f"{course['name']}　待开练", "", "待开练", "", "",
-                             EMPTY_ROOT_HTML)
+                             EMPTY_ROOT_HTML, overview=render_overview_html(conn))
     return render_round_page(conn, paths, root, review=root["state"] != "待批改")
 
 
@@ -530,4 +619,5 @@ def render_mistakes_html(conn, paths, items):
         nav.append(f'<a href="#{qid}">错题 {k}</a>' + "".join(subs))
     content = "".join(articles) or '<div class="empty-state"><h2>暂无错题</h2><p>当前没有仍未消除的错题。</p></div>'
     return fill_template(f"{course['name']} · 错题汇总", f"{course['name']}　错题汇总", fmt_time(now_utc()),
-                         "错题本", controls_html("错题本"), "".join(nav), content)
+                         "错题本", controls_html("错题本"), "".join(nav), content,
+                         overview=render_overview_html(conn))
