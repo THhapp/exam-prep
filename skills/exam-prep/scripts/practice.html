@@ -127,6 +127,7 @@ article,section.part{scroll-margin-top:calc(var(--header-h,4.2rem) + 1rem)}
 const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
 const header=$('header');
 function syncHeaderHeight(){if(header)document.documentElement.style.setProperty('--header-h',header.offsetHeight+'px')}
+function headerH(){return header?header.offsetHeight:64}
 syncHeaderHeight();addEventListener('resize',syncHeaderHeight);
 const ovBtn=$('#overview-btn'),ovPanel=$('#overview-panel');
 function setOverview(open){
@@ -156,6 +157,7 @@ function filter(){
  for(const q of all('article'))
   q.classList.toggle('skip',!q.querySelector('section.part:not(.filtered)'));
  if(empty)empty.hidden=!!$('section.part:not(.filtered)');
+ syncHeaderHeight();
 }
 if(pick){
  pick.onchange=filter;
@@ -166,7 +168,8 @@ if(toggle)toggle.onclick=()=>{
  if(pick){pick.value='';filter()}
  $('em').textContent=plain?'试卷':'评阅';
  toggle.textContent=plain?'查看评阅':'查看试卷';
- const q=all('article:not(.skip)').find(a=>a.getBoundingClientRect().bottom>120);
+ syncHeaderHeight();
+ const q=all('article:not(.skip)').find(a=>a.getBoundingClientRect().bottom>headerH()+24);
  if(q)q.scrollIntoView();
 };
 for(const a of all('nav a'))a.onclick=()=>{
@@ -177,7 +180,7 @@ function anchorId(a){
  try{return decodeURIComponent(a.hash.slice(1))}catch{return a.hash.slice(1)}
 }
 function locate(){
- const q=all('article:not(.skip)').find(a=>a.getBoundingClientRect().bottom>145);
+ const q=all('article:not(.skip)').find(a=>a.getBoundingClientRect().bottom>headerH()+48);
  for(const a of all('nav a:not(.sub)'))a.classList.toggle('active',!!q&&anchorId(a)===q.id)
 }
 addEventListener('scroll',locate);locate();

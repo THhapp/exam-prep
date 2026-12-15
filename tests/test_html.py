@@ -1023,6 +1023,71 @@ class HtmlTests(PrepTestCase):
         self.assertTrue(mistakes_path.is_file())
         check_overview(mistakes_path, "views/mistakes", full_overview)
 
+        # 4) Overview XSS / placeholder re-injection hardening.
+        cx = self.new_course("r19_xss")
+        xss_chapter = "第1章 </aside><script>alert('ch')</script>@@overview@@"
+        xss_name = "考点<script>alert('name')</script>@@content@@"
+        xss_plan = "PLAN_XSS 计划 </aside>@@overview@@@@content@@\n\n<script>alert('plan')</script>"
+        xss_clue = "CLUE_XSS 线索</aside><script>alert('clue')</script>"
+        [px] = self.add_points([
+            point_spec(xss_name, chapter=xss_chapter, weight=3, criteria="XSS_CRIT 不进入总览"),
+        ], course=cx)
+        self.course_set({"plan_md": xss_plan}, course=cx)
+        self.clue_add([
+            {"content": xss_clue, "chapter": "第1章 </aside>@@overview@@",
+             "source": "<script>alert('src')</script>"},
+        ], course=cx)
+        payload_x = simple_paper("R19 XSS 轮", [
+            part("q1.1", [pt_ref(px, main=True)], prompt="R19 XSS 设问", answer="A", rubric="R"),
+        ])
+        rid_x, _, _ = self.draft_and_publish(payload_x, course=cx)
+        self.grade(rid_x, [gpart("q1.1", [res(px, "全对")], answer_text="作", analysis_md="析")], course=cx)
+        for label, path in (("xss-root", self.root_page(cx)), ("xss-view", self.view_page(rid_x, cx))):
+            with self.subTest(page=label):
+                raw = path.read_text(encoding="utf-8")
+                dom = parse_html(raw)
+                panel = find_by_id(dom, "overview-panel")
+                self.assertIsNotNone(panel, f"{label}: #overview-panel missing")
+                self.assertEqual(panel.find_all(tag="details"), [],
+                                 f"{label}: overview must contain zero <details>")
+                self.assertEqual(panel.find_all(tag="script"), [],
+                                 f"{label}: injected <script> element inside overview")
+                self.assertNotIn("<script>alert(", raw, f"{label}: unescaped injected script found")
+                self.assertNotIn("</aside><script>", raw, f"{label}: unescaped </aside> breakout found")
+                self.assertIn("&lt;/aside&gt;", raw, f"{label}: </aside> must be escaped")
+                ptext = panel.visible_text()
+                self.assertNotIn("XSS_CRIT", ptext, f"{label}: overview leaked criteria sentinel")
+                for literal in ("@@overview@@", "@@content@@", "</aside>",
+                                "<script>alert('ch')</script>", "<script>alert('name')</script>",
+                                "<script>alert('plan')</script>", "<script>alert('clue')</script>",
+                                "<script>alert('src')</script>"):
+                    self.assertIn(literal, ptext, f"{label}: literal {literal!r} lost from overview text")
+
+        # 5) All-excluded points: overview never says 尚未导入考点; shows non-scope hint + chapter.
+        ce = self.new_course("r19_excluded")
+        [e1, _e2] = self.add_points([
+            point_spec("R19 不考考点", chapter="第2章 全排除", scope="不考", scope_note="超纲"),
+            point_spec("R19 了解考点", chapter="第2章 全排除", scope="了解", scope_note="仅了解"),
+        ], course=ce)
+        panel_e = find_by_id(parse_html(self.root_page(ce).read_text(encoding="utf-8")), "overview-panel")
+        self.assertIsNotNone(panel_e, "all-excluded: #overview-panel missing")
+        self.assertEqual(panel_e.find_all(tag="details"), [])
+        etext = panel_e.visible_text()
+        self.assertNotIn("尚未导入考点", etext,
+                         "all-excluded points must not be reported as 尚未导入考点")
+        self.assertIn("当前无考内考点（另有 2 个考点已标为不考/了解）", etext)
+        self.assertIn("第2章 全排除", etext)
+        self.assertIn("0/0（2 非考内）", etext)
+        # Mixed: an all-excluded chapter stays visible next to an active chapter.
+        self.update_points([{"id": e1, "scope": "考内", "chapter": "第1章 考内"}], course=ce)
+        panel_e2 = find_by_id(parse_html(self.root_page(ce).read_text(encoding="utf-8")), "overview-panel")
+        etext2 = panel_e2.visible_text()
+        self.assertNotIn("当前无考内考点", etext2)
+        self.assertIn("第1章 考内", etext2)
+        self.assertIn("0/1", etext2)
+        self.assertIn("第2章 全排除", etext2)
+        self.assertIn("0/0（1 非考内）", etext2)
+
     # ------------------------------------------------------------------
     # R20
     # ------------------------------------------------------------------
@@ -1128,3 +1193,37 @@ class HtmlTests(PrepTestCase):
                              f"{label}: JS must set --header-h dynamically")
             self.assertIn("offsetHeight", scripts, f"{label}: header.offsetHeight missing")
             self.assertIn("resize", scripts, f"{label}: resize listener for --header-h missing")
+            main_js = script_texts(dom)[-1]
+            self.assertRegex(
+                main_js,
+                r"function\s+headerH\s*\(\s*\)\s*\{\s*return\s+header\s*\?\s*header\.offsetHeight\s*:\s*64\s*;?\s*\}",
+                f"{label}: headerH() helper missing or malformed")
+            filter_m = re.search(r"function\s+filter\s*\(\s*\)\s*\{([\s\S]*?)\n\}", main_js)
+            self.assertIsNotNone(filter_m, f"{label}: filter() function missing")
+            self.assertRegex(filter_m.group(1), r"syncHeaderHeight\s*\(\s*\)",
+                             f"{label}: filter() must call syncHeaderHeight()")
+            toggle_m = re.search(r"toggle\.onclick\s*=\s*\(\)\s*=>\s*\{([\s\S]*?)\n\};", main_js)
+            self.assertIsNotNone(toggle_m, f"{label}: toggle.onclick handler missing")
+            tb = toggle_m.group(1)
+            tb_compact = re.sub(r"\s+", "", tb)
+            self.assertIn("syncHeaderHeight()", tb,
+                          f"{label}: toggle.onclick must call syncHeaderHeight()")
+            self.assertIn("headerH()+24", tb_compact,
+                          f"{label}: toggle.onclick anchor threshold must use headerH()+24")
+            self.assertNotIn("bottom>120", tb_compact,
+                             f"{label}: toggle.onclick still hardcodes 120")
+            self.assertLess(tb.index("classList.toggle('plain')"), tb.index("syncHeaderHeight()"),
+                            f"{label}: syncHeaderHeight must run after classList.toggle")
+            self.assertLess(tb.index("filter()"), tb.index("syncHeaderHeight()"),
+                            f"{label}: syncHeaderHeight must run after filter()")
+            self.assertLess(tb.index("syncHeaderHeight()"), tb.index("headerH()+24"),
+                            f"{label}: syncHeaderHeight must run before anchor calculation")
+            locate_m = re.search(r"function\s+locate\s*\(\s*\)\s*\{([\s\S]*?)\n\}", main_js)
+            self.assertIsNotNone(locate_m, f"{label}: locate() function missing")
+            lb_compact = re.sub(r"\s+", "", locate_m.group(1))
+            self.assertIn("headerH()+48", lb_compact,
+                          f"{label}: locate() threshold must use headerH()+48")
+            self.assertNotIn(">145", lb_compact,
+                             f"{label}: locate() still hardcodes 145")
+            self.assertNotIn("bottom>120", main_js, f"{label}: hardcoded 120 scroll threshold remains")
+            self.assertNotIn(">145", main_js, f"{label}: hardcoded 145 scroll threshold remains")

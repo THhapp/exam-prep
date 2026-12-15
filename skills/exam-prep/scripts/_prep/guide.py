@@ -84,7 +84,8 @@ GUIDE_COMMANDS = {
     "grade": ["round grade <id> (--file <path> | --stdin)", "round show <id> [--for-grade] [--json]",
               "round show --html", "round show <id> --html", "status [--chapter <c>] [--json]",
               "export points [--out <path>]", "export plan [--out <path>]",
-              "export feedback --round <id> [--out <path>]", "export mistakes [--all] [--html | --out <path>]"],
+              "export feedback --round <id> [--out <path>]", "export mistakes [--all] [--html | --out <path>]",
+              "sync [--all-views]"],
 }
 GUIDE_FIELDS = {
     "init": {

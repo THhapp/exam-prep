@@ -370,7 +370,7 @@ def asset_data_uri(paths, filename):
 def figure_button(paths, filename, alt):
     try:
         uri = asset_data_uri(paths, filename)
-    except ValueError:
+    except (ValueError, OSError):
         return f'<p class="erratum">附件缺失：{esc(filename)}（{esc(alt)}）</p>'
     return f'<button class="figure" type="button"><img src="{uri}" alt="{esc(alt)}"></button>'
 
@@ -385,13 +385,19 @@ def render_overview_html(conn):
     """右上角总览浮层：只展示进度/状态/计划/线索，绝不包含 criteria、原题、标答或采分点。"""
     course = course_dict(conn)
     derived = derive_all(conn)
-    active = [(pd, d) for pd, d in derived.values() if pd["status"] == "有效" and pd["scope"] == "考内"]
+    valid = [(pd, d) for pd, d in derived.values() if pd["status"] == "有效"]
+    active = [(pd, d) for pd, d in valid if pd["scope"] == "考内"]
+    excluded = len(valid) - len(active)
     counts = {"已过": 0, "初步过": 0, "待复测": 0, "未测": 0}
     chapters = {}
-    for pd, d in active:
+    for pd, d in valid:
+        ch = chapters.setdefault(pd["chapter"], {"chapter": pd["chapter"], "passed": 0, "total": 0,
+                                                 "retest": 0, "excluded": 0})
+        if pd["scope"] != "考内":
+            ch["excluded"] += 1
+            continue
         state = d["state"]
         counts[state] = counts.get(state, 0) + 1
-        ch = chapters.setdefault(pd["chapter"], {"chapter": pd["chapter"], "passed": 0, "total": 0, "retest": 0})
         ch["total"] += 1
         if state == "已过":
             ch["passed"] += 1
@@ -408,8 +414,10 @@ def render_overview_html(conn):
         pct = f"{passed / total * 100:.1f}%"
         out.append(f'<div class="ov-bar" role="progressbar" aria-valuemin="0" aria-valuemax="{total}" '
                    f'aria-valuenow="{passed}"><span style="width:{pct}"></span></div>')
-    else:
+    elif not valid:
         out.append('<div class="ov-empty">尚未导入考点</div>')
+    else:
+        out.append(f'<div class="ov-empty">当前无考内考点（另有 {excluded} 个考点已标为不考/了解）</div>')
     out.append('</div>')
 
     priority = [(pd, d) for pd, d in active if d["state"] in ("待复测", "初步过")]
@@ -433,9 +441,13 @@ def render_overview_html(conn):
     if chapters:
         out.append('<div class="ov-sec"><div class="ov-h">分章进度</div>')
         for ch in chapters.values():
-            retest = f'<span class="ov-retest">{ch["retest"]} 待复测</span>' if ch["retest"] else ""
+            if ch["total"]:
+                retest = f'<span class="ov-retest">{ch["retest"]} 待复测</span>' if ch["retest"] else ""
+                num = f'{ch["passed"]}/{ch["total"]}{retest}'
+            else:
+                num = f'0/0（{ch["excluded"]} 非考内）'
             out.append(f'<div class="ov-chapter"><span class="ov-ch-name">{esc(ch["chapter"])}</span>'
-                       f'<span class="ov-ch-num">{ch["passed"]}/{ch["total"]}{retest}</span></div>')
+                       f'<span class="ov-ch-num">{num}</span></div>')
         out.append('</div>')
 
     if course["plan_md"].strip():
