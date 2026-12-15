@@ -36,7 +36,7 @@ description: >-
 每次接手先执行 `prep status`，按返回值分流：
 
 - 返回未初始化（`--json` 中 `initialized: false`）→ 进入阶段 1 建库。
-- 存在 `待批改` 轮次 → 用 `prep round show <id> --for-grade` 取回冻结卷面，按学习者意图重述题面或收卷批改。
+- 存在 `待批改` 轮次 → 用 `prep round show <id> --for-grade` 取回冻结卷面，按学习者意图重述题面（不泄露标答）或收卷批改。
 - 文本摘要被截断或用户限定了筛选范围 → 补读 `prep status --json`（限定章节时加 `--chapter <c>`）或 `prep course show`。
 
 ## 阶段路由

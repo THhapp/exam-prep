@@ -63,7 +63,7 @@
 
 ## 4. 产出什么结果
 
-1. `prep round draft`（首次）或 `prep round update <id>`（改稿）写入完整 `title` 与 `questions` 载荷：本地题图路径直接传入 `images`，由程序复制到 `_agent/prep/assets/<sha256前16位>.<ext>`；`title` 写明轮次序号与章节或主题。核对返回的 `round_id`、`parts`、各 `points[]` 的 `is_main` / `is_objective` 与 `warnings`，有 `warnings` 时逐条处理。
+1. `prep round draft`（首次）或 `prep round update <id>`（改稿）写入完整 `title` 与 `questions` 载荷：本地题图路径直接传入 `images`，由程序复制到 `_agent/prep/assets/<sha256前16位>.<ext>`；`title` 写明轮次序号与章节或主题。核对草稿中各 `points[]` 的 `is_main` / `is_objective`，并核对命令返回的 `round_id`、`parts` 与 `warnings`，有 `warnings` 时逐条处理。
 2. 核验无误后执行 `prep round publish <id>`，确认返回 `state` 为 `待批改`、`publish_seq` 已分配，且根页面 `练习.html` 更新成功。
 3. 页面写入失败时按提示执行 `prep round show --html` 恢复根页：已批改轮用 `prep round show <id> --html` 重建 `_agent/prep/views/r<id>.html`（匹配根轮时同步根页），待批改轮带 `<id> --html` 同样重建根页，再通知学习者。
 4. 用 2–3 句直白汉语告知开练：轮次与标题、题量、建议用时、作答方式（对话回复或上传照片）；同时把完整题面呈现在对话中。
