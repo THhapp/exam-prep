@@ -620,24 +620,39 @@ class CliTests(PrepTestCase):
         self.assertEqual(p8["state"], "待批改")
         self.assertEqual(p8["publish_seq"], 1)
 
-        # 9) existing pending round and root page stay unchanged on a rejected publish attempt.
+        # 9) existing pending round and root page stay unchanged on rejected draft/publish.
         cp = self.new_course("a01_pending_preserved")
         pa, pb = self.add_points([point_spec("甲"), point_spec("乙")], course=cp)
         ok_rid, _, _ = self.draft_and_publish(
             single_point_paper("原待批轮", pa, main=True), course=cp)
         root_hash = sha256_file(self.root_page(cp))
         pending_row = self.db_round(ok_rid, course=cp)
-        bad_draft = self.draft(simple_paper("非法草稿", [
+
+        # (a) duplicate part keys are rejected at draft time, leaving state untouched.
+        r_dup = self.expect_fail("round", "draft", obj=simple_paper("非法草稿", [
             part("q1.1", [pt_ref(pa, main=True)], prompt="一", answer="A", rubric="R"),
             part("q1.1", [pt_ref(pb, main=True)], prompt="二", answer="B", rubric="R"),
+        ]), use_file=True, course=cp)
+        self.assert_mentions(r_dup.combined, "q1.1")
+        self.assertEqual(sha256_file(self.root_page(cp)), root_hash)
+        self.assertEqual(self.db_round(ok_rid, course=cp), pending_row)
+        self.assertEqual([r["id"] for r in self.db_rounds(course=cp)], [ok_rid])
+
+        # (b) a valid draft succeeds, but publishing it while ok_rid is 待批改 is rejected.
+        good_draft = self.draft(simple_paper("合法草稿", [
+            part("q1.1", [pt_ref(pa, main=True)], prompt="一", answer="A", rubric="R"),
+            part("q1.2", [pt_ref(pb, main=True)], prompt="二", answer="B", rubric="R"),
         ]), course=cp)
-        bad_rid = norm_id(bad_draft["round_id"])
-        self.expect_fail("round", "publish", str(bad_rid), course=cp)
+        second_rid = norm_id(good_draft["round_id"])
+        self.assertEqual(self.db_round(second_rid, course=cp)["state"], "草稿")
+        self.expect_fail("round", "publish", str(second_rid), course=cp)
         self.assertEqual(sha256_file(self.root_page(cp)), root_hash)
         self.assertEqual(self.db_round(ok_rid, course=cp), pending_row)
         pending = [r for r in self.db_rounds(course=cp) if r["state"] == "待批改"]
         self.assertEqual([r["id"] for r in pending], [ok_rid])
-        self.assertEqual(self.db_round(bad_rid, course=cp)["state"], "草稿")
+        second_row = self.db_round(second_rid, course=cp)
+        self.assertEqual(second_row["state"], "草稿")
+        self.assertIsNone(second_row["publish_seq"])
 
     # ------------------------------------------------------------------
     # A02
