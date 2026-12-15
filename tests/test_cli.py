@@ -2359,3 +2359,168 @@ class CliTests(PrepTestCase):
         self.assertEqual(dest_b.read_bytes(), img_b)
         self.assertEqual(tree_hashes(self.assets_dir(c2)), {fname_b: sha256_bytes(img_b)},
                          "R16(b): failed request left an unreferenced orphan or temp file")
+
+        # (c)/(d) COMMIT-stage failure: write_tx must own cleanup for both a still-active
+        # transaction and a simulated SQLite auto-rollback that released the write lock.
+        class _CommitFailConn(sqlite3.Connection):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self.fail_mode = None
+                self.observed_in_tx = None
+                self.after_fail_hook = None
+
+            def commit(self):
+                mode, self.fail_mode = self.fail_mode, None
+                if mode == "in_tx":
+                    self.observed_in_tx = self.in_transaction
+                    raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+                if mode == "auto_rollback":
+                    self.observed_in_tx = self.in_transaction
+                    self.rollback()
+                    if self.after_fail_hook is not None:
+                        self.after_fail_hook(self.in_transaction)
+                    raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+                return super().commit()
+
+        def run_update_with_commit_failure(course, rid, payload, mode, label, after_fail_hook=None):
+            paths = store.prep_paths(course)
+            payload_file = self.tmp / f"r16_commit_{label}.json"
+            payload_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            conn = sqlite3.connect(str(db_path(course)), factory=_CommitFailConn)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.fail_mode = mode
+            conn.after_fail_hook = after_fail_hook
+            real_session = rounds_mod.db_session
+
+            @contextlib.contextmanager
+            def fake_session(_dir):
+                try:
+                    yield conn, paths
+                finally:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
+
+            rounds_mod.db_session = fake_session
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        rounds_mod.cmd_round_update(types.SimpleNamespace(
+                            dir=str(course), id=str(rid), file=str(payload_file), stdin=False))
+                return out.getvalue(), conn.observed_in_tx
+            finally:
+                rounds_mod.db_session = real_session
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+
+        # (c) commit() raises sqlite3.IntegrityError with the transaction still active.
+        c3 = self.new_course("r16_c")
+        [pid3] = self.add_points([point_spec("R16 提交失败考点")], course=c3)
+        img_shared_c = unique_png_bytes(1620)
+        src_shared_c = write_bytes(self.tmp / "r16_src_c" / "shared.png", img_shared_c)
+        fname_shared_c = sha256_bytes(img_shared_c)[:16] + ".png"
+        dest_shared_c = self.assets_dir(c3) / fname_shared_c
+        keep_c = norm_id(self.draft(simple_paper(
+            "R16 共享引用轮", [
+                part("q1.1", [pt_ref(pid3, main=True)], prompt="R16_KEEP_C", answer="A", rubric="R"),
+            ], images=[src_shared_c.as_posix()]), course=c3)["round_id"])
+        r5 = norm_id(self.draft(single_point_paper(
+            "R16 提交失败草稿", pid3, prompt="R16_COMMIT_OLD_C"), course=c3)["round_id"])
+        self.assertTrue(dest_shared_c.is_file())
+        self.assertEqual(tree_hashes(self.assets_dir(c3)), {fname_shared_c: sha256_bytes(img_shared_c)})
+        img_unique_c = unique_png_bytes(1621)
+        src_unique_c = write_bytes(self.tmp / "r16_src_c" / "unique.png", img_unique_c)
+        fname_unique_c = sha256_bytes(img_unique_c)[:16] + ".png"
+        dest_unique_c = self.assets_dir(c3) / fname_unique_c
+        self.assertFalse(dest_unique_c.exists())
+        payload_c = simple_paper("R16_提交失败新标题", [
+            part("q1.1", [pt_ref(pid3, main=True)], prompt="R16_COMMIT_NEW_C", answer="A", rubric="R"),
+        ], images=[src_shared_c.as_posix(), src_unique_c.as_posix()])
+        snap_c = self.snapshot(c3)
+        stdout_c, observed_c = run_update_with_commit_failure(c3, r5, payload_c, "in_tx", "c")
+        self.assertEqual(stdout_c, "", "R16(c): failed update must not print success JSON")
+        self.assertIs(observed_c, True, "R16(c): commit failure must occur while transaction is active")
+        self.assertEqual(self.snapshot(c3), snap_c, "R16(c): failed commit must leave DB unchanged")
+        row_c = self.db_round(r5, course=c3)
+        self.assertEqual(row_c["title"], "R16 提交失败草稿")
+        self.assertEqual(json.loads(row_c["paper_json"])["questions"][0].get("images", []), [])
+        row_keep = self.db_round(keep_c, course=c3)
+        self.assertEqual(json.loads(row_keep["paper_json"])["questions"][0]["images"], [fname_shared_c])
+        self.assertTrue(dest_shared_c.is_file(), "R16(c): pre-existing shared asset must be kept")
+        self.assertEqual(dest_shared_c.read_bytes(), img_shared_c)
+        self.assertFalse(dest_unique_c.exists(), "R16(c): request-only new asset must be cleaned up")
+        self.assertEqual(tree_hashes(self.assets_dir(c3)), {fname_shared_c: sha256_bytes(img_shared_c)},
+                         "R16(c): assets dir must contain only the shared asset (no orphan/temp)")
+
+        # (d) commit() fails after SQLite auto-rolls back (lock released): cleanup must re-acquire
+        # the write lock, re-check live references, and keep an asset now referenced elsewhere.
+        c4 = self.new_course("r16_d")
+        [pid4] = self.add_points([point_spec("R16 自动回滚考点")], course=c4)
+        r7 = norm_id(self.draft(single_point_paper(
+            "R16 自动回滚草稿", pid4, prompt="R16_D_OLD"), course=c4)["round_id"])
+        r8 = norm_id(self.draft(single_point_paper(
+            "R16 并发引用草稿", pid4, prompt="R16_D_REF"), course=c4)["round_id"])
+        img_shared_d = unique_png_bytes(1622)
+        src_shared_d = write_bytes(self.tmp / "r16_src_d" / "shared.png", img_shared_d)
+        fname_shared_d = sha256_bytes(img_shared_d)[:16] + ".png"
+        dest_shared_d = self.assets_dir(c4) / fname_shared_d
+        img_unique_d = unique_png_bytes(1623)
+        src_unique_d = write_bytes(self.tmp / "r16_src_d" / "unique.png", img_unique_d)
+        fname_unique_d = sha256_bytes(img_unique_d)[:16] + ".png"
+        dest_unique_d = self.assets_dir(c4) / fname_unique_d
+        self.assertFalse(dest_shared_d.exists())
+        self.assertFalse(dest_unique_d.exists())
+        payload_d = simple_paper("R16_自动回滚新标题", [
+            part("q1.1", [pt_ref(pid4, main=True)], prompt="R16_D_NEW", answer="A", rubric="R"),
+        ], images=[src_shared_d.as_posix(), src_unique_d.as_posix()])
+        before_r7 = self.db_round(r7, course=c4)
+        before_r8 = self.db_round(r8, course=c4)
+        snap_d = self.snapshot(c4)
+        hook_seen = {}
+
+        def concurrent_reference(in_tx_after_rollback):
+            hook_seen["in_tx"] = in_tx_after_rollback
+            other = sqlite3.connect(str(db_path(c4)))
+            try:
+                row8 = other.execute("SELECT paper_json FROM rounds WHERE id = ?", (r8,)).fetchone()
+                paper8 = json.loads(row8[0])
+                paper8["questions"][0]["images"] = [fname_shared_d]
+                other.execute("UPDATE rounds SET paper_json = ? WHERE id = ?",
+                              (json.dumps(paper8, ensure_ascii=False), r8))
+                other.commit()
+            finally:
+                other.close()
+            hook_seen["shared_exists_before_cleanup"] = dest_shared_d.is_file()
+            hook_seen["unique_exists_before_cleanup"] = dest_unique_d.is_file()
+
+        stdout_d, observed_d = run_update_with_commit_failure(
+            c4, r7, payload_d, "auto_rollback", "d", after_fail_hook=concurrent_reference)
+        self.assertEqual(stdout_d, "", "R16(d): failed update must not print success JSON")
+        self.assertIs(observed_d, True, "R16(d): commit() must be entered with an active transaction")
+        self.assertIs(hook_seen.get("in_tx"), False,
+                      "R16(d): simulated auto-rollback must leave in_transaction False")
+        self.assertTrue(hook_seen.get("shared_exists_before_cleanup"),
+                        "R16(d): shared asset must exist before reference-aware cleanup")
+        self.assertTrue(hook_seen.get("unique_exists_before_cleanup"),
+                        "R16(d): request-only asset must exist before reference-aware cleanup")
+        after_r7 = self.db_round(r7, course=c4)
+        self.assertEqual(after_r7, before_r7, "R16(d): failed update must leave its round unchanged")
+        self.assertEqual(json.loads(after_r7["paper_json"])["questions"][0].get("images", []), [])
+        self.assertEqual(json.loads(after_r7["paper_json"])["questions"][0]["parts"][0]["prompt"],
+                         "R16_D_OLD")
+        after_r8 = self.db_round(r8, course=c4)
+        for col in ("title", "state", "publish_seq", "published_at", "graded_at", "created_at"):
+            self.assertEqual(after_r8[col], before_r8[col], f"R16(d): concurrent round column {col} changed")
+        self.assertEqual(json.loads(after_r8["paper_json"])["questions"][0]["images"], [fname_shared_d])
+        snap_after = self.snapshot(c4)
+        for table in ("course", "points", "grades", "clues"):
+            self.assertEqual(snap_after[table], snap_d[table], f"R16(d): failed commit altered table {table}")
+        self.assertEqual(len(snap_after["rounds"]), len(snap_d["rounds"]))
+        self.assertTrue(dest_shared_d.is_file(),
+                        "R16(d): cleanup deleted an asset now referenced by a committed round")
+        self.assertEqual(dest_shared_d.read_bytes(), img_shared_d)
+        self.assertFalse(dest_unique_d.exists(),
+                         "R16(d): unreferenced request-only asset must be cleaned up")
+        self.assertEqual(tree_hashes(self.assets_dir(c4)), {fname_shared_d: sha256_bytes(img_shared_d)},
+                         "R16(d): assets dir must keep only the referenced asset (no orphan/temp)")
