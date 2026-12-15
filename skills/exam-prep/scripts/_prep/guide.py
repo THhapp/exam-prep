@@ -95,7 +95,9 @@ GUIDE_FIELDS = {
         "course set": (["name", "exam_date", "exam_notes", "roadmap", "preferences"], [],
                        "仅更新显式字段；exam_date 为 YYYY-MM-DD 或 null；"
                        "roadmap 为对象数组，每项字段 chapter/title/point_ids/focus"
-                       "（title 与非空 point_ids 必填，需为有效考内点 ID，整组替换，传 [] 清空）；"
+                       "（title 与非空 point_ids 必填，需为有效考内点 ID，整组替换，传 [] 清空；"
+                       "同一轮 point_ids 不得重复（支持整数或 p 前缀）；仅接受有效考内点；"
+                       "提交后未覆盖考内点以 warnings 提示）；"
                        "preferences 为短句字符串数组，≤8 条、单条 ≤60 字，整组替换"),
         "point import": (["chapter", "code", "name", "criteria", "scope", "weight", "scope_note", "source"],
                          ["chapter", "name"], "scope 默认 考内；weight 默认 2；code/criteria/scope_note/source 默认空串"),

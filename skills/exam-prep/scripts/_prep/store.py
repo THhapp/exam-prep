@@ -254,6 +254,13 @@ def open_db(course):
     conn = sqlite3.connect(str(paths["db"]))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    uv = conn.execute("PRAGMA user_version").fetchone()[0]
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(course)")}
+    if uv != 4 or "roadmap_json" not in cols:
+        conn.close()
+        raise ValueError(
+            f"课程库版本不兼容（user_version={uv}，需要 v0.4 结构含 roadmap_json）。"
+            "请备份旧库后重新初始化，或使用对应版本。")
     _OPEN_DBS.append(conn)
     return conn, paths
 
@@ -360,26 +367,39 @@ def validate_roadmap(conn, items, warnings):
     return normalized
 
 
-def replace_point_in_roadmap(conn, old_pid, new_pids):
-    """在 roadmap 条目内原地把 old_pid 展开为 new_pids（保持顺序并按条目内去重）。"""
+def replace_point_in_roadmap(conn, old_pid, new_in_scope_pids, warnings=None, skipped_pids=None):
+    """在 roadmap 条目内原地把 old_pid 展开为考内子点（保持顺序并按条目内去重）；
+    非考内子点跳过并提醒；条目被清空时移除该计划轮次并提醒。"""
     roadmap = _read_roadmap(conn)
+    appeared = False
     changed = False
+    kept = []
     for item in roadmap:
         ids = item.get("point_ids", [])
         if old_pid not in ids:
+            kept.append(item)
             continue
+        appeared = True
         rebuilt = []
         for pid in ids:
             if pid == old_pid:
-                for npid in new_pids:
+                for npid in new_in_scope_pids:
                     if npid not in rebuilt:
                         rebuilt.append(npid)
             elif pid not in rebuilt:
                 rebuilt.append(pid)
-        item["point_ids"] = rebuilt
         changed = True
+        if rebuilt:
+            item["point_ids"] = rebuilt
+            kept.append(item)
+        elif warnings is not None:
+            warnings.append(
+                f"roadmap 中计划轮次「{item.get('title', '')}」的考点已全部移出考内或删除，已自动移除该计划轮次")
+    if appeared and skipped_pids and warnings is not None:
+        warnings.append(
+            f"考点 p{old_pid} 拆分出的非考内子点（{', '.join('p' + str(i) for i in skipped_pids)}）未加入 roadmap")
     if changed:
-        _write_roadmap(conn, roadmap)
+        _write_roadmap(conn, kept)
     return changed
 
 

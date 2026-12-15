@@ -50,31 +50,34 @@ def _one_line(text):
 
 
 def _md_cell(text):
-    """\u8868\u683c\u5355\u5143\u683c\u8f6c\u4e49\uff1a\u5355\u884c\u5316\u5e76\u628a | \u8f6c\u4e49\u4e3a \\|\uff0c\u907f\u514d\u7834\u574f Markdown \u8868\u683c\u7ed3\u6784\u3002"""
-    return _one_line(text).replace("|", "\\|")
+    """表格单元格转义：单行化并先转义反斜杠再把 | 转义为 \\|，避免破坏 Markdown 表格结构。"""
+    return _one_line(text).replace("\\", "\\\\").replace("|", "\\|")
 
 
-_ATX_HEADING = re.compile(r"^(#{1,6})(\s+.*)$")
+_ATX_HEADING = re.compile(r"^( {0,3})(#{1,6})([ \t]+.*)$")
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
 def _shift_headings(md, delta=2):
     """将 Markdown 中的 ATX 标题整体降级 delta 级（上限 ######），跳过 fenced code block。"""
     out, fence = [], None
     for line in str(md).splitlines():
-        stripped = line.lstrip()
         if fence is not None:
             out.append(line)
-            if stripped.startswith(fence):
+            char, length = fence
+            if re.match(r"^ {0,3}" + re.escape(char) + "{" + str(length) + r",}\s*$", line):
                 fence = None
             continue
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            fence = stripped[:3]
+        m_open = _FENCE_OPEN.match(line)
+        if m_open:
+            run = m_open.group(1)
+            fence = (run[0], len(run))
             out.append(line)
             continue
         m = _ATX_HEADING.match(line)
         if m:
-            level = min(len(m.group(1)) + delta, 6)
-            line = "#" * level + m.group(2)
+            level = min(len(m.group(2)) + delta, 6)
+            line = m.group(1) + "#" * level + m.group(3)
         out.append(line)
     return "\n".join(out)
 
@@ -93,7 +96,10 @@ def render_points_md(conn):
     lines = [f"# {_one_line(course['name'])} · 考点", ""]
     valid = [(pd, d) for pd, d in derived.values() if pd["status"] == "有效"]
     if not valid:
-        lines.append("（当前库内尚无有效考点，请先运行 `prep point import` 导入考点；导入后本文件会自动更新。）")
+        if not derived:
+            lines.append("（当前库内尚无有效考点，请先运行 `prep point import` 导入考点；导入后本文件会自动更新。）")
+        else:
+            lines.append(f"（当前库内无有效考点；共有 {len(derived)} 个已停用或已拆分考点。）")
         return "\n".join(lines) + "\n"
     in_scope_all = [(pd, d) for pd, d in valid if pd["scope"] == "考内"]
     counts = {"已过": 0, "初步过": 0, "待复测": 0, "未测": 0}
@@ -126,7 +132,7 @@ def render_points_md(conn):
                       "| --- | --- | --- | --- |"]
             for pd, d in excluded:
                 code = _md_cell(pd["code"]) or "—"
-                name = f"~~{_md_cell(pd['name'])}~~"
+                name = f"~~{_md_cell(pd['name']).replace('~', '\\~')}~~"
                 scope = _md_cell(pd["scope"])
                 note = _md_cell(pd["scope_note"]) or "—"
                 lines.append(f"| {code} | {name} | {scope} | {note} |")
@@ -311,7 +317,15 @@ def cmd_status(args):
     conn, paths = open_db(args.dir)
     course = course_dict(conn)
     derived = derive_all(conn)
-    enriched_roadmap = enrich_roadmap(conn, derived)
+    all_roadmap = enrich_roadmap(conn, derived)
+    if args.chapter is not None:
+        enriched_roadmap = [
+            item for item in all_roadmap
+            if item["chapter"] == args.chapter
+            or any(pid in derived and derived[pid][0]["chapter"] == args.chapter
+                   for pid in item["point_ids"])]
+    else:
+        enriched_roadmap = all_roadmap
     has_study_plan_file = paths["study_plan_md"].is_file()
     active = conn.execute("SELECT * FROM rounds WHERE state = '待批改' LIMIT 1").fetchone()
     drafts = [round_view(r) for r in conn.execute("SELECT * FROM rounds WHERE state = '草稿' ORDER BY id")]
@@ -359,7 +373,7 @@ def cmd_status(args):
     passed_points.sort(key=lambda it: it["id"])
     out = {"initialized": True, "reminder": "默认高标准闭卷验收（不主动提议放弃或降难）",
            "course": {"name": course["name"], "exam_date": course["exam_date"], "exam_notes": course["exam_notes"],
-                      "preferences": course["preferences"], "has_roadmap": bool(enriched_roadmap)},
+                      "preferences": course["preferences"], "has_roadmap": bool(all_roadmap)},
            "roadmap": enriched_roadmap, "has_study_plan_file": has_study_plan_file,
            "coverage": coverage, "queues": buckets, "passed_points": passed_points, "open_clues": clues,
            "active_round": round_view(active) if active is not None else None, "draft_rounds": drafts}
@@ -447,7 +461,7 @@ def guard_out_path(course_root, out_arg):
         rel_parts = [p.lower() for p in Path(os.path.relpath(norm_target, norm_root)).parts]
         if rel_parts and (
             rel_parts[0] == "raw"
-            or rel_parts in (["练习.html"], ["考点.md"], ["备考纲要.md"])
+            or rel_parts in (["练习.html"], ["考点.md"], ["备考纲要.md"], ["复习计划.md"])
             or (len(rel_parts) >= 3 and rel_parts[:2] == ["_agent", "prep"]
                 and (rel_parts[2] in ("assets", "views") or rel_parts[2].startswith("prep.db")))
         ):
@@ -456,10 +470,10 @@ def guard_out_path(course_root, out_arg):
     root = Path(course_root)
     prep_dir = root / "_agent" / "prep"
     protected_files = [
-        root / "练习.html", root / "考点.md", root / "备考纲要.md",
+        root / "练习.html", root / "考点.md", root / "备考纲要.md", root / "复习计划.md",
         prep_dir / "prep.db", prep_dir / "prep.db-wal", prep_dir / "prep.db-shm", prep_dir / "prep.db-journal",
     ]
-    if target.exists():
+    if not protected_hit and target.exists():
         for p in protected_files:
             if p.exists():
                 try:
@@ -468,6 +482,31 @@ def guard_out_path(course_root, out_arg):
                         break
                 except OSError:
                     pass
+    if not protected_hit and target.exists():
+        try:
+            st = os.stat(target)
+        except OSError:
+            st = None
+        if st is not None and st.st_nlink > 1:
+            t_id = (st.st_dev, st.st_ino)
+            for protected_dir in (root / "raw", prep_dir / "assets", prep_dir / "views"):
+                if protected_hit or not protected_dir.exists():
+                    continue
+                for dirpath, _dirnames, filenames in os.walk(str(protected_dir)):
+                    for fname in filenames:
+                        fp = os.path.join(dirpath, fname)
+                        try:
+                            if os.path.samefile(target, fp):
+                                protected_hit = True
+                                break
+                            fst = os.stat(fp)
+                            if (fst.st_dev, fst.st_ino) == t_id:
+                                protected_hit = True
+                                break
+                        except OSError:
+                            continue
+                    if protected_hit:
+                        break
     cur = target.parent
     while not cur.exists() and cur.parent != cur:
         cur = cur.parent
@@ -494,15 +533,14 @@ def guard_out_path(course_root, out_arg):
 
     if protected_hit:
         raise ValueError(f"--out 目标 {out_arg} 指向受保护路径（raw/、练习.html、考点.md、备考纲要.md、"
-                         "prep.db、assets/、views/），已拒绝")
+                         "复习计划.md、prep.db、assets/、views/），已拒绝")
     return target.resolve()
 
 
 def output_text(text, out_arg, paths):
     if out_arg:
         target = guard_out_path(paths["root"], out_arg)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        write_text_atomic(target, text)
         print(json.dumps({"out": str(target), "chars": len(text)}, ensure_ascii=False))
     else:
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
