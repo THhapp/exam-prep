@@ -222,7 +222,7 @@ def collect_mistakes(conn, include_all):
         paper = json.loads(r["paper_json"])
         rows_by_part = load_round_rows(conn, r["id"])
         for qi, q in enumerate(paper.get("questions", []), 1):
-            for part in q.get("parts", []):
+            for part_index, part in enumerate(q.get("parts", []), 1):
                 rows = order_part_rows(part, rows_by_part.get(part["key"], []))
                 if not any(x["result"] in ("有错", "粗心") for x in rows):
                     continue
@@ -235,7 +235,8 @@ def collect_mistakes(conn, include_all):
                             break
                     if not unresolved:
                         continue
-                out.append({"round": dict(r), "qi": qi, "question": q, "part": part, "rows": rows})
+                out.append({"round": dict(r), "qi": qi, "question": q, "part": part, "rows": rows,
+                            "part_index": part_index})
     return out
 
 

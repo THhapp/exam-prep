@@ -98,25 +98,120 @@ def inline(text):
 
 def _is_table_sep(line):
     s = line.strip()
-    if "|" not in s:
+    if not _has_table_pipe(s):
         return False
-    cells = [c.strip() for c in s.strip("|").split("|")]
-    return all(re.fullmatch(r":?-{3,}:?", c) for c in cells)
+    cells = [c.strip() for c in _split_table_row(s)]
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", c) for c in cells)
+
+
+def _split_table_cells(line):
+    """按行内代码、数学定界与转义感知切分表格行；返回 (cells, had_top_pipe)。"""
+    s = line.strip()
+    cells, buf = [], []
+    had_pipe = False
+    starts_pipe = ends_pipe = False
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            if i + 1 < n and s[i + 1] == "|" and not _escaped(s, i):
+                buf.append("|")
+                i += 2
+                continue
+            if i + 1 < n and s[i + 1] == "(" and not _escaped(s, i):
+                j = s.find("\\)", i + 2)
+                if j != -1:
+                    buf.append(s[i:j + 2])
+                    i = j + 2
+                    continue
+            if i + 1 < n and s[i + 1] == "$":
+                buf.append(s[i:i + 2])
+                i += 2
+                continue
+            buf.append(c)
+            i += 1
+            continue
+        if c == "`":
+            k = 1
+            while i + k < n and s[i + k] == "`":
+                k += 1
+            fence = "`" * k
+            j = i + k
+            close = -1
+            while True:
+                j = s.find(fence, j)
+                if j == -1:
+                    break
+                if (j == 0 or s[j - 1] != "`") and (j + k == n or s[j + k] != "`"):
+                    close = j
+                    break
+                j += 1
+            if close != -1:
+                buf.append(s[i:close + k])
+                i = close + k
+                continue
+            buf.append(fence)
+            i += k
+            continue
+        if c == "$":
+            if i + 1 < n and s[i + 1] == "$":
+                j = s.find("$$", i + 2)
+                if j != -1:
+                    buf.append(s[i:j + 2])
+                    i = j + 2
+                    continue
+                buf.append("$$")
+                i += 2
+                continue
+            if i + 1 < n and not s[i + 1].isspace() and not _escaped(s, i):
+                j, close = i + 1, -1
+                while j < n:
+                    if s[j] == "$" and not (j + 1 < n and s[j + 1] == "$") \
+                            and not s[j - 1].isspace() and not _escaped(s, j):
+                        close = j
+                        break
+                    j += 1
+                if close != -1:
+                    buf.append(s[i:close + 1])
+                    i = close + 1
+                    continue
+            buf.append("$")
+            i += 1
+            continue
+        if c == "|":
+            had_pipe = True
+            if i == 0:
+                starts_pipe = True
+            if i == n - 1:
+                ends_pipe = True
+            cells.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(c)
+        i += 1
+    cells.append("".join(buf))
+    if starts_pipe and cells:
+        cells = cells[1:]
+    if ends_pipe and cells:
+        cells = cells[:-1]
+    return [c.strip() for c in cells], had_pipe
 
 
 def _split_table_row(line):
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if s.endswith("|"):
-        s = s[:-1]
-    return [c.strip() for c in s.split("|")]
+    cells, _ = _split_table_cells(line)
+    return cells
+
+
+def _has_table_pipe(line):
+    _, had_pipe = _split_table_cells(line)
+    return had_pipe
 
 
 def _parse_table(lines, i, caption_html):
     header = _split_table_row(lines[i])
     rows, i = [], i + 2
-    while i < len(lines) and lines[i].strip() and "|" in lines[i]:
+    while i < len(lines) and lines[i].strip() and _has_table_pipe(lines[i]):
         rows.append(_split_table_row(lines[i]))
         i += 1
     head_html = "".join("<th>" + inline(c) + "</th>" for c in header)
@@ -176,12 +271,12 @@ def rich_blocks(text):
             if tail.strip():
                 blocks.append(("p", "<p>" + inline(tail.strip()) + "</p>"))
             continue
-        if "|" not in line and s.endswith(("：", ":")) and i + 1 < n and "|" in lines[i + 1] \
+        if not _has_table_pipe(line) and s.endswith(("：", ":")) and i + 1 < n and _has_table_pipe(lines[i + 1]) \
                 and i + 2 < n and _is_table_sep(lines[i + 2]):
             tbl, i = _parse_table(lines, i + 1, inline(s))
             table_buf.append(tbl)
             continue
-        if "|" in line and i + 1 < n and _is_table_sep(lines[i + 1]):
+        if _has_table_pipe(line) and i + 1 < n and _is_table_sep(lines[i + 1]):
             tbl, i = _parse_table(lines, i, None)
             table_buf.append(tbl)
             continue
@@ -199,7 +294,7 @@ def rich_blocks(text):
             ns = nxt.strip()
             if not ns or ns.startswith("```") or ns.startswith("$$") or re.match(r"^\s*-\s+", nxt):
                 break
-            if "|" in nxt and i + 1 < n and _is_table_sep(lines[i + 1]):
+            if _has_table_pipe(nxt) and i + 1 < n and _is_table_sep(lines[i + 1]):
                 break
             para.append(nxt)
             i += 1
@@ -325,9 +420,9 @@ def render_assessment(paths, pmap, part, rows):
             '</div>')
 
 
-def render_article(paths, pmap, q, qid, h2_text, rows_by_part=None, sid_prefix=""):
+def render_article(paths, pmap, q, qid, h2_text, rows_by_part=None, sid_prefix="", start_part=1):
     parts_html, sub_nav = [], []
-    for pi, part in enumerate(q.get("parts", []), 1):
+    for pi, part in enumerate(q.get("parts", []), start_part):
         sid = f"p-{sid_prefix}{part['key']}"
         attrs, assessment = "", ""
         if rows_by_part is not None:
@@ -398,7 +493,8 @@ def render_mistakes_html(conn, paths, items):
         qid = f"m{k}"
         h2 = f"第 {r['id']} 轮 · 第 {it['qi']} 题" + (f"：{q['title']}" if q.get("title") else "") + f" · 小问 {part['key']}"
         art, subs = render_article(paths, pmap, {"stem": q.get("stem", ""), "images": q.get("images", []), "parts": [part]},
-                                   qid, h2, {part["key"]: rows}, sid_prefix=f"{qid}-")
+                                   qid, h2, {part["key"]: rows}, sid_prefix=f"{qid}-",
+                                   start_part=it["part_index"])
         articles.append(art)
         nav.append(f'<a href="#{qid}">错题 {k}</a>' + "".join(subs))
     content = "".join(articles) or '<div class="empty-state"><h2>暂无错题</h2><p>当前没有仍未消除的错题。</p></div>'

@@ -719,6 +719,106 @@ class HtmlTests(PrepTestCase):
                 self.assertIn("afterprint", scripts_all)
 
     # ------------------------------------------------------------------
+    # R13
+    # ------------------------------------------------------------------
+    def test_R13_table_pipes_inside_math_code_and_escaped(self):
+        """R13: table cells split only on pipes outside math/code/escapes; escaped pipe restored; normal tables unchanged."""
+        c = self.new_course("r13")
+        [pid] = self.add_points([point_spec("R13 表格考点")], course=c)
+        special = "\n".join([
+            "| 公式 | 代码 | 转义 |",
+            "|---|---|---|",
+            r"|$P(A|B)$|`x | y`|a\|b|",
+        ])
+        normal = "\n".join([
+            "| 列1 | 列2 | 列3 |",
+            "|---|---|---|",
+            "| 甲 | 乙 | 丙 |",
+        ])
+        payload = simple_paper(
+            "R13 表格轮",
+            [part("q1.1", [pt_ref(pid, main=True)],
+                  prompt="设问表格：\n\n" + special,
+                  answer="标答表格：\n\n" + special,
+                  rubric="采分表格：\n\n" + special)],
+            stem="题干表格：\n\n" + special + "\n\n" + normal,
+        )
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+
+        def check_tables(dom, label, expected_specials):
+            specials, normals = [], []
+            for tbl in dom.find_all(cls="tbl"):
+                if _math_nodes(tbl) or tbl.find_all(tag="code"):
+                    specials.append(tbl)
+                else:
+                    normals.append(tbl)
+            self.assertEqual(len(specials), expected_specials, f"{label}: special table count")
+            for tbl in specials:
+                tds = tbl.find_all(tag="td")
+                self.assertEqual(len(tds), 3, f"{label}: special table must have exactly 3 td")
+                maths = _math_nodes(tds[0])
+                self.assertEqual(len(maths), 1, f"{label}: cell 1 must hold one complete .math")
+                self.assertEqual(maths[0].text().strip(), "P(A|B)", f"{label}: math text")
+                codes = tds[1].find_all(tag="code")
+                self.assertEqual(len(codes), 1, f"{label}: cell 2 must hold one complete <code>")
+                self.assertEqual(codes[0].text().strip(), "x | y", f"{label}: code text")
+                self.assertEqual(tds[2].text().strip(), "a|b", f"{label}: escaped pipe cell text")
+                self.assertEqual(len(tbl.find_all(tag="th")), 3, f"{label}: header columns")
+            self.assertEqual(len(normals), 1, f"{label}: normal table count")
+            for tbl in normals:
+                tds = tbl.find_all(tag="td")
+                self.assertEqual([td.text().strip() for td in tds], ["甲", "乙", "丙"],
+                                 f"{label}: normal table cells unchanged")
+                self.assertEqual(len(tbl.find_all(tag="th")), 3, f"{label}: normal header columns")
+
+        paper_dom = parse_html(self.root_page(c).read_text(encoding="utf-8"))
+        check_tables(paper_dom, "paper", 2)  # stem + prompt
+        self.grade(rid, [gpart("q1.1", [res(pid, "全对")], answer_text="作答", analysis_md="解析")],
+                   course=c)
+        view_dom = parse_html(self.view_page(rid, c).read_text(encoding="utf-8"))
+        check_tables(view_dom, "view", 4)  # stem + prompt + answer + rubric
+        root_review = parse_html(self.root_page(c).read_text(encoding="utf-8"))
+        check_tables(root_review, "root-review", 4)
+
+    # ------------------------------------------------------------------
+    # R14
+    # ------------------------------------------------------------------
+    def test_R14_mistakes_html_preserves_original_part_number(self):
+        """R14: mistakes.html for only q1.2 keeps original part number (2) in body and sidebar nav."""
+        c = self.new_course("r14")
+        p1, p2 = self.add_points(
+            [point_spec("R14 第一问考点"), point_spec("R14 第二问考点")], course=c)
+        payload = simple_paper("R14 两问轮", [
+            part("q1.1", [pt_ref(p1, main=True)], prompt="R14_PROMPT_11", answer="A11", rubric="R11"),
+            part("q1.2", [pt_ref(p2, main=True)], prompt="R14_PROMPT_12", answer="A12", rubric="R12"),
+        ], qkey="q1", qtitle="R14 两问题")
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        self.grade(rid, [
+            gpart("q1.1", [res(p1, "全对")], answer_text="R14_ANS_11", analysis_md="R14_AN_11"),
+            gpart("q1.2", [res(p2, "有错", ["方法"])], answer_text="R14_ANS_12", analysis_md="R14_AN_12"),
+        ], course=c)
+        out = self.ok_json("export", "mistakes", "--all", "--html", course=c)
+        self.assertEqual(out.get("count"), 1)
+        mhtml = self.course / "_agent" / "prep" / "views" / "mistakes.html"
+        self.assertTrue(mhtml.is_file())
+        dom = parse_html(mhtml.read_text(encoding="utf-8"))
+        article = dom.find(tag="article")
+        self.assertIsNotNone(article)
+        h2 = article.find(tag="h2")
+        self.assertIn("q1.2", h2.text(), "mistakes title must still name q1.2")
+        section = find_by_id(dom, "p-m1-q1.2")
+        self.assertIsNotNone(section, "mistakes section for q1.2 missing")
+        num = section.find(tag="b")
+        self.assertIsNotNone(num)
+        self.assertEqual(num.text().strip(), "(2)", "body part number must preserve original (2)")
+        nav = dom.find(tag="nav")
+        self.assertIsNotNone(nav)
+        subs = [a for a in nav.find_all(tag="a") if a.has_class("sub")]
+        self.assertEqual([a.text().strip() for a in subs], ["(2)"],
+                         "sidebar sub nav must show original (2)")
+        self.assertEqual(subs[0].attrs.get("href"), "#p-m1-q1.2")
+
+    # ------------------------------------------------------------------
     # R03
     # ------------------------------------------------------------------
     def test_R03_template_placeholder_injection_escaped(self):
