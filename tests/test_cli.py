@@ -1,0 +1,1508 @@
+"""T10-T13, T15-T17 and A01-A04, A09-A13: CLI contracts, validation and artifacts."""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import shutil
+import sqlite3
+from pathlib import Path
+
+try:
+    from .helpers import (
+        PrepTestCase, norm_id, norm_ids, db_path, fmt_cli, point_spec, pt_ref, part,
+        question, paper, simple_paper, single_point_paper, res, gpart, contains_marker,
+        find_part_dicts, find_dicts_with_key, grade_row_value, write_bytes,
+        find_part_section,
+        unique_png_bytes, unique_jpg_bytes, parse_html, html_text, decoded_images,
+        find_meta_csp, find_by_id, css_text, all_scripts_text, tree_hashes, sha256_file,
+        sha256_bytes, ids_of_queue, json_text, set_round_times,
+    )
+except ImportError:
+    from helpers import (
+        PrepTestCase, norm_id, norm_ids, db_path, fmt_cli, point_spec, pt_ref, part,
+        question, paper, simple_paper, single_point_paper, res, gpart, contains_marker,
+        find_part_dicts, find_dicts_with_key, grade_row_value, write_bytes,
+        find_part_section,
+        unique_png_bytes, unique_jpg_bytes, parse_html, html_text, decoded_images,
+        find_meta_csp, find_by_id, css_text, all_scripts_text, tree_hashes, sha256_file,
+        sha256_bytes, ids_of_queue, json_text, set_round_times,
+    )
+
+
+def db_rows_by_key(rows):
+    return {(r["part_key"], norm_id(r["point_id"])): r for r in rows}
+
+
+def parse_json_col(value):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except Exception:
+            return value
+    return value
+
+
+class CliTests(PrepTestCase):
+
+    # ------------------------------------------------------------------
+    # T10
+    # ------------------------------------------------------------------
+    def test_T10_first_grade_missing_duplicate_extra_rolls_back(self):
+        """T10: first grade missing point / duplicate key / extra part all roll back atomically."""
+        c = self.new_course("t10")
+        a, b, cc = self.add_points([
+            point_spec("甲"), point_spec("乙"), point_spec("丙"),
+        ], course=c)
+        payload = simple_paper("T10 轮", [
+            part("q1.1", [pt_ref(a, main=True), pt_ref(b, main=False)],
+                 prompt="多考点小问", answer="A11", rubric="R11"),
+            part("q1.2", [pt_ref(cc, main=True)], prompt="单考点小问", answer="A12", rubric="R12"),
+        ])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+
+        def valid():
+            return [
+                gpart("q1.1", [res(a, "全对"), res(b, "全对")], answer_text="作1", analysis_md="析1"),
+                gpart("q1.2", [res(cc, "全对")], answer_text="作2", analysis_md="析2"),
+            ]
+
+        # 1) missing one associated point B
+        parts = valid()
+        parts[0]["results"] = [res(a, "全对")]
+        r = self.grade_fail(rid, parts, course=c)
+        self.assert_mentions(r.combined, "q1.1")
+        self.assert_mentions(r.combined, str(b), f"p{b}")
+        self.assertEqual(self.db_grades(rid, course=c), [])
+        self.assertEqual(self.db_round(rid, course=c)["state"], "待批改")
+        self.assertFalse(self.view_page(rid, c).exists())
+
+        # 2) duplicate key inside a part
+        parts = valid()
+        parts[0]["results"] = [res(a, "全对"), res(a, "全对")]
+        r = self.grade_fail(rid, parts, course=c)
+        self.assert_mentions(r.combined, "q1.1", str(a), "重复", "duplicate")
+        self.assertEqual(self.db_grades(rid, course=c), [])
+        self.assertEqual(self.db_round(rid, course=c)["state"], "待批改")
+
+        # 3) extra nonexistent part
+        parts = valid() + [gpart("q9.9", [res(a, "全对")], answer_text="多余", analysis_md="多")]
+        r = self.grade_fail(rid, parts, course=c)
+        self.assert_mentions(r.combined, "q9.9")
+        self.assertEqual(self.db_grades(rid, course=c), [])
+        self.assertEqual(self.db_round(rid, course=c)["state"], "待批改")
+
+        # 4) extra nonexistent point inside an existing part
+        parts = valid()
+        parts[0]["results"] = [res(a, "全对"), res(b, "全对"), res(9999, "全对")]
+        r = self.grade_fail(rid, parts, course=c)
+        self.assert_mentions(r.combined, "9999", "q1.1")
+        self.assertEqual(self.db_grades(rid, course=c), [])
+        self.assertEqual(self.db_round(rid, course=c)["state"], "待批改")
+        self.assertFalse(self.view_page(rid, c).exists())
+
+        # Valid full submission now succeeds with exactly 3 rows (proof of no partial writes).
+        out = self.grade(rid, valid(), course=c)
+        self.assertEqual(out.get("state"), "已批改")
+        rows = self.db_grades(rid, course=c)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({(r["part_key"], norm_id(r["point_id"])) for r in rows},
+                         {("q1.1", a), ("q1.1", b), ("q1.2", cc)})
+        self.assertTrue(self.view_page(rid, c).is_file())
+
+    # ------------------------------------------------------------------
+    # T11
+    # ------------------------------------------------------------------
+    def test_T11_partial_regrade_omitted_answer_preserves_others(self):
+        """T11: partial regrade omitting answer_text leaves other fields/parts untouched; revalidates."""
+        c = self.new_course("t11")
+        a, b, cc = self.add_points([point_spec("甲"), point_spec("乙"), point_spec("丙")], course=c)
+        ref = write_bytes(self.tmp / "t11_src" / "page1.png", unique_png_bytes(111))
+        payload = simple_paper("T11 轮", [
+            part("q1.1", [pt_ref(a, main=True), pt_ref(b, main=False)],
+                 prompt="多考点", answer="STD11", rubric="RUB11"),
+            part("q1.2", [pt_ref(cc, main=True)], prompt="单考点", answer="STD12", rubric="RUB12"),
+        ])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        self.grade(rid, [
+            gpart("q1.1", [res(a, "全对"), res(b, "有错", ["原理"])],
+                  answer_text="Q11_ORIGINAL_ANSWER", answer_refs=[ref.as_posix()],
+                  analysis_md="Q11_ORIGINAL_ANALYSIS"),
+            gpart("q1.2", [res(cc, "全对")],
+                  answer_text="Q12_ORIGINAL_ANSWER", analysis_md="Q12_ORIGINAL_ANALYSIS"),
+        ], course=c)
+
+        before_rows = db_rows_by_key(self.db_grades(rid, course=c))
+        before_round = self.db_round(rid, course=c)
+
+        # Local regrade: only one result changes; answer_text/answer_refs omitted.
+        self.grade(rid, [{
+            "part": "q1.1",
+            "analysis_md": "Q11_NEW_ANALYSIS",
+            "results": [{"point_id": a, "result": "粗心", "causes": ["计算"]}],
+        }], course=c)
+
+        after_rows = db_rows_by_key(self.db_grades(rid, course=c))
+        self.assertEqual(set(after_rows), set(before_rows))
+        # q1.1 shared fields updated on all rows while omitted answer/refs are preserved.
+        for key in (("q1.1", a), ("q1.1", b)):
+            row = after_rows[key]
+            self.assertEqual(row["answer_text"], "Q11_ORIGINAL_ANSWER")
+            self.assertEqual(row["answer_refs_json"], before_rows[key]["answer_refs_json"])
+            self.assertEqual(row["analysis_md"], "Q11_NEW_ANALYSIS")
+            self.assertEqual(int(row["is_main"]), int(before_rows[key]["is_main"]))
+            self.assertEqual(int(row["is_objective"]), int(before_rows[key]["is_objective"]))
+        self.assertEqual(after_rows[("q1.1", a)]["result"], "粗心")
+        self.assertEqual(parse_json_col(after_rows[("q1.1", a)]["causes_json"]), ["计算"])
+        # untouched row B keeps result/causes, row C / q1.2 untouched field-for-field.
+        self.assertEqual(after_rows[("q1.1", b)]["result"], "有错")
+        self.assertEqual(after_rows[("q1.1", b)]["causes_json"], before_rows[("q1.1", b)]["causes_json"])
+        for key in (("q1.2", cc),):
+            self.assertEqual(after_rows[key], before_rows[key], f"untouched row {key} drifted")
+
+        # Merged whole-round validation still rejects invalid 粗心 with ability cause.
+        snap = self.snapshot(c)
+        r = self.grade_fail(rid, [gpart("q1.2", [res(cc, "粗心", ["原理"])],
+                                        answer_text="ignored", analysis_md="ignored")], course=c)
+        self.assert_mentions(r.combined, "causes", "错因", "粗心")
+        self.assertEqual(self.snapshot(c), snap)
+
+        after_round = self.db_round(rid, course=c)
+        for col in ("publish_seq", "published_at", "graded_at", "created_at", "state"):
+            self.assertEqual(after_round[col], before_round[col])
+
+    # ------------------------------------------------------------------
+    # T12
+    # ------------------------------------------------------------------
+    def test_T12_correction_effective_answer_rubric_erratum(self):
+        """T12: correction on first grade and regrade keeps frozen originals; effective/erratum in show/HTML/export."""
+        c = self.new_course("t12")
+        a, b = self.add_points([point_spec("甲"), point_spec("乙")], course=c)
+        payload = simple_paper("T12 勘误轮", [
+            part("q1.1", [pt_ref(a, main=True)], prompt="STEM_GAMMA_PROMPT",
+                 answer="ORIG_ANS_ALPHA", rubric="ORIG_RUBRIC_BETA"),
+            part("q1.2", [pt_ref(b, main=True)], prompt="STEM_Q12_PROMPT",
+                 answer="ORIG_ANS_Q12", rubric="ORIG_RUBRIC_Q12"),
+        ], stem="T12_STEM_ROOT_MARKER")
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        paper_json_before = self.db_round(rid, course=c)["paper_json"]
+
+        # First-grade correction: modify rubric only.
+        self.grade(rid, [
+            gpart("q1.1", [res(a, "有错", ["方法"])], answer_text="作答11", analysis_md="解析11",
+                  correction={"rubric": "NEW_RUBRIC_DELTA", "erratum": "ERRATUM_ONE_EPS"}),
+            gpart("q1.2", [res(b, "有错", ["方法"])], answer_text="作答12", analysis_md="解析12"),
+        ], course=c)
+        paper_after_first = self.db_round(rid, course=c)["paper_json"]
+
+        # Regrade q1.2: result change + correction modifying answer only.
+        self.grade(rid, [gpart(
+            "q1.2", [res(b, "粗心", ["计算"])],
+            answer_text="作答12",
+            analysis_md="改判为粗心",
+            correction={"answer": "NEW_ANSWER_ZETA", "erratum": "ERRATUM_TWO_ETA"},
+        )], course=c)
+
+        # DB frozen paper_json still has original answer/rubric/stem; corrections stored separately.
+        paper_obj = json.loads(self.db_round(rid, course=c)["paper_json"])
+        p11 = find_part_dicts(paper_obj, "q1.1")[0]
+        p12 = find_part_dicts(paper_obj, "q1.2")[0]
+        self.assertEqual(p11.get("answer"), "ORIG_ANS_ALPHA")
+        self.assertEqual(p11.get("rubric"), "ORIG_RUBRIC_BETA")
+        self.assertEqual(p12.get("answer"), "ORIG_ANS_Q12")
+        self.assertEqual(p12.get("rubric"), "ORIG_RUBRIC_Q12")
+        self.assertEqual(p11.get("prompt"), "STEM_GAMMA_PROMPT")
+        self.assertEqual(p12.get("prompt"), "STEM_Q12_PROMPT")
+        self.assertIn("T12_STEM_ROOT_MARKER", paper_json_before)
+        self.assertIn("ORIG_ANS_Q12", paper_after_first)
+
+        # show JSON: original frozen strings AND effective values + errata are all queryable.
+        shown = self.show(rid, course=c)
+        shown_dump = json_text(shown)
+        for marker in (
+            "ORIG_ANS_ALPHA", "ORIG_RUBRIC_BETA", "ORIG_ANS_Q12", "ORIG_RUBRIC_Q12",
+            "NEW_RUBRIC_DELTA", "ERRATUM_ONE_EPS", "NEW_ANSWER_ZETA", "ERRATUM_TWO_ETA",
+            "STEM_GAMMA_PROMPT", "T12_STEM_ROOT_MARKER",
+        ):
+            self.assertIn(marker, shown_dump, f"round show missing {marker}")
+
+        # HTML (view + root): effective rubric/answer + erratum in .erratum nodes; stem unchanged.
+        for path in (self.view_page(rid, c), self.root_page(c)):
+            dom = parse_html(path.read_text(encoding="utf-8"))
+            errata = [n for n in dom.descendants() if n.has_class("erratum")]
+            self.assertEqual(len(errata), 2, f"expected 2 erratum blocks in {path.name}")
+            errata_text = " ".join(n.text() for n in errata)
+            self.assertIn("ERRATUM_ONE_EPS", errata_text)
+            self.assertIn("ERRATUM_TWO_ETA", errata_text)
+            self.assertIn("勘误", errata_text)
+            s11 = self._section(dom, "q1.1")
+            s12 = self._section(dom, "q1.2")
+            self.assertIn("NEW_RUBRIC_DELTA", s11.visible_text())
+            self.assertIn("NEW_ANSWER_ZETA", s12.visible_text())
+            self.assertIn("STEM_GAMMA_PROMPT", dom.visible_text())
+            self.assertIn("T12_STEM_ROOT_MARKER", dom.visible_text())
+
+        # export feedback: vertical markdown with effective answer/rubric/erratum and unchanged stem.
+        fb = self.export_text("feedback", "--round", str(rid), course=c)
+        for marker in ("NEW_RUBRIC_DELTA", "ERRATUM_ONE_EPS", "NEW_ANSWER_ZETA",
+                       "ERRATUM_TWO_ETA", "STEM_GAMMA_PROMPT", "ORIG_RUBRIC_Q12"):
+            self.assertIn(marker, fb, f"export feedback missing {marker}")
+
+        # export mistakes: effective answer/erratum consistent.
+        mk = self.export_text("mistakes", course=c)
+        for marker in ("ORIG_ANS_ALPHA", "ERRATUM_ONE_EPS", "NEW_ANSWER_ZETA",
+                       "ERRATUM_TWO_ETA", "STEM_GAMMA_PROMPT"):
+            self.assertIn(marker, mk, f"export mistakes missing {marker}")
+
+    def _section(self, dom, part_key):
+        return find_part_section(dom, part_key)
+
+    # ------------------------------------------------------------------
+    # T13
+    # ------------------------------------------------------------------
+    def test_T13_split_or_publish_inactive_criteria_rejected(self):
+        """T13: split point referenced by 待批改 or publish paper referencing split/empty-criteria main point rejected."""
+        c = self.new_course("t13")
+        a, cc, d = self.add_points([
+            point_spec("待批引用点"),
+            point_spec("将被拆分点"),
+            point_spec("空标准点", criteria=""),
+        ], course=c)
+        r1, _, _ = self.draft_and_publish(
+            single_point_paper("T13 待批轮", a, main=True, part_key="q1.1"), course=c)
+        snap_before = self.snapshot(c)
+        r = self.fail("point", "split", str(a), obj=[
+            {"name": "子点1", "criteria": "子验收1"},
+            {"name": "子点2", "criteria": "子验收2"},
+        ], course=c)
+        self.assert_mentions(r.combined, str(a), f"p{a}")
+        self.assertEqual(self.snapshot(c), snap_before, "rejected split must not modify DB")
+        self.assertEqual(self.point(a, course=c)["status"], "有效")
+
+        # Withdraw pending round; drafts do not block split.
+        self.delete_round(r1, course=c)
+        draft_r2 = self.draft(simple_paper("T13 已拆引用草稿", [
+            part("q1.1", [pt_ref(cc, main=True)], prompt="引用将被拆分点", answer="A", rubric="R"),
+        ]), course=c)
+        r2 = norm_id(draft_r2["round_id"])
+        split_resp = self.split_point(cc, [
+            {"name": "子C1", "criteria": "子C验收1"},
+            {"name": "子C2", "criteria": "子C验收2"},
+        ], course=c)
+        self.assertEqual(norm_id(split_resp["parent_id"]), cc)
+        self.assertEqual(len(split_resp["children"]), 2)
+        self.assertEqual(self.point(cc, course=c)["status"], "已拆分")
+
+        r = self.fail("round", "publish", str(r2), course=c)
+        self.assert_mentions(r.combined, "q1.1")
+        self.assert_mentions(r.combined, str(cc), f"p{cc}")
+        row = self.db_round(r2, course=c)
+        self.assertEqual(row["state"], "草稿")
+        self.assertIsNone(row["publish_seq"])
+
+        # Empty-criteria main point cannot be published.
+        draft_r3 = self.draft(simple_paper("T13 空标准草稿", [
+            part("q1.1", [pt_ref(d, main=True)], prompt="引用空标准点", answer="A", rubric="R"),
+        ]), course=c)
+        r3 = norm_id(draft_r3["round_id"])
+        r = self.fail("round", "publish", str(r3), course=c)
+        self.assert_mentions(r.combined, "q1.1")
+        self.assert_mentions(r.combined, str(d), f"p{d}")
+        row3 = self.db_round(r3, course=c)
+        self.assertEqual(row3["state"], "草稿")
+        self.assertIsNone(row3["publish_seq"])
+        self.assertEqual([x for x in self.db_rounds(course=c) if x["state"] == "待批改"], [])
+
+    # ------------------------------------------------------------------
+    # T15
+    # ------------------------------------------------------------------
+    def test_T15_page_write_failure_then_show_html_recovery(self):
+        """T15: simulated os.replace failure after grade commits DB; round show <id> --html rebuilds losslessly."""
+        c = self.new_course("t15")
+        [pid] = self.add_points([point_spec("恢复考点")], course=c)
+        rid, _, _ = self.draft_and_publish(simple_paper("T15 恢复轮", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="T15_PROMPT",
+                 answer="T15_STD_ANSWER", rubric="T15_RUBRIC"),
+        ]), course=c)
+
+        block = self.view_page(rid, c)
+        self.assertFalse(block.exists())
+        block.mkdir()  # target is a directory -> os.replace must fail
+
+        r = self.run_cli("round", "grade", str(rid), obj={"parts": [
+            gpart("q1.1", [res(pid, "全对")], answer_text="T15_USER_ANSWER",
+                  analysis_md="T15_ANALYSIS_MARKER"),
+        ]}, course=c)
+        self.assertNotEqual(r.returncode, 0, "grade must report page-write failure\n" + fmt_cli(r))
+        self.assertIn("--html", r.stderr)
+        self.assertRegex(r.stderr, r"round\s+show")
+
+        # DB action was committed before HTML write.
+        row = self.db_round(rid, course=c)
+        self.assertEqual(row["state"], "已批改")
+        self.assertIsNotNone(row["graded_at"])
+        rows = self.db_grades(rid, course=c)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["answer_text"], "T15_USER_ANSWER")
+
+        block.rmdir()
+        snap = self.snapshot(c)
+        self.ok("round", "show", str(rid), "--html", course=c)
+        self.assertEqual(self.snapshot(c), snap, "recovery must not mutate DB")
+
+        view = self.view_page(rid, c)
+        self.assertTrue(view.is_file())
+        view_txt = view.read_text(encoding="utf-8")
+        for marker in ("T15_USER_ANSWER", "T15_ANALYSIS_MARKER", "T15_STD_ANSWER", "T15_RUBRIC"):
+            self.assertIn(marker, view_txt)
+        root_txt = self.root_page(c).read_text(encoding="utf-8")
+        for marker in ("T15_USER_ANSWER", "T15_ANALYSIS_MARKER", "T15_STD_ANSWER"):
+            self.assertIn(marker, root_txt)
+
+    # ------------------------------------------------------------------
+    # T16
+    # ------------------------------------------------------------------
+    def test_T16_images_copied_to_assets_and_survive_source_delete(self):
+        """T16: question image and multi-page answer_refs are SHA-copied into assets and survive source deletion."""
+        c = self.new_course("t16")
+        [pid] = self.add_points([point_spec("图片考点", weight=2)], course=c)
+        src_dir = self.tmp / "t16_src"
+        q_bytes = unique_png_bytes(161)
+        p1_bytes = unique_png_bytes(162)
+        p2_bytes = unique_jpg_bytes(163)
+        q_src = write_bytes(src_dir / "question.png", q_bytes)
+        p1_src = write_bytes(src_dir / "page1.png", p1_bytes)
+        p2_src = write_bytes(src_dir / "page2.jpg", p2_bytes)
+
+        q_name = sha256_bytes(q_bytes)[:16] + ".png"
+        p1_name = sha256_bytes(p1_bytes)[:16] + ".png"
+        p2_name = sha256_bytes(p2_bytes)[:16] + ".jpg"
+
+        payload = simple_paper("T16 图片轮", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="看图作答", answer="A", rubric="R"),
+        ], images=[q_src.as_posix()])
+        rid, d, _ = self.draft_and_publish(payload, course=c)
+        self.assertIn("warnings", d)
+        self.grade(rid, [gpart("q1.1", [res(pid, "全对")],
+                               answer_text="作答", analysis_md="解析",
+                               answer_refs=[p1_src.as_posix(), p2_src.as_posix()])], course=c)
+
+        assets = self.assets_dir(c)
+        for name, data in ((q_name, q_bytes), (p1_name, p1_bytes), (p2_name, p2_bytes)):
+            f = assets / name
+            self.assertTrue(f.is_file(), f"asset {name} missing; assets={list(assets.iterdir())}")
+            self.assertEqual(f.read_bytes(), data)
+
+        # Delete all source images; show/pages must still resolve them from assets.
+        shutil.rmtree(src_dir)
+        shown = self.show(rid, course=c)
+        dump = json_text(shown)
+        self.assertIn(q_name, dump)
+        self.assertIn(p1_name, dump)
+        self.assertIn(p2_name, dump)
+        rows = shown.get("existing_grades") or []
+        q11_rows = [r for r in rows if (r.get("part_key") or r.get("part")) == "q1.1"]
+        self.assertTrue(q11_rows, f"existing_grades missing q1.1: {rows!r}")
+        for row in q11_rows:
+            refs = grade_row_value(row, "answer_refs")
+            if isinstance(refs, str):
+                refs = parse_json_col(refs)
+            self.assertEqual(list(refs or []), [p1_name, p2_name])
+
+        for path in (self.view_page(rid, c), self.root_page(c)):
+            dom = parse_html(path.read_text(encoding="utf-8"))
+            decoded = decoded_images(dom)
+            for label, data in (("question", q_bytes), ("page1", p1_bytes), ("page2", p2_bytes)):
+                self.assertIn(data, decoded, f"{label} image bytes not inlined in {path.name}")
+            for src in (img.attrs.get("src", "") for img in dom.find_all(tag="img")):
+                self.assertTrue(src.startswith("data:image/"),
+                                f"non-inline image src in {path.name}: {src[:80]!r}")
+
+    # ------------------------------------------------------------------
+    # T17
+    # ------------------------------------------------------------------
+    def test_T17_validation_redlines_and_json_stdout(self):
+        """T17: control chars rejected; math tab/CR warn; \\n kept; 粗心 ability cause rejected; prefs cap; uninitialized status."""
+        # Uninitialized status: explicit JSON, exit 0, never creates DB.
+        empty = self.tmp / "t17_empty"
+        empty.mkdir()
+        r = self.run_cli("status", "--json", course=empty)
+        self.assertEqual(r.returncode, 0, fmt_cli(r))
+        data = r.json()
+        self.assertIs(data.get("initialized"), False)
+        self.assertTrue(str(data.get("next", "")).startswith("prep init --name"))
+        self.assertFalse((empty / "_agent").exists())
+        self.assertEqual(list(empty.iterdir()), [])
+        rt = self.run_cli("status", course=empty)
+        self.assertEqual(rt.returncode, 0)
+        self.assertIn("init", rt.stdout)
+
+        c = self.new_course("t17")
+        [pid] = self.add_points([point_spec("红线考点")], course=c)
+
+        # Illegal control characters rejected with field location.
+        r = self.fail("course", "set", obj={"exam_notes": "bad\x0cform"}, course=c)
+        self.assert_mentions(r.combined, "exam_notes", "考情")
+        r = self.fail("course", "set", obj={"exam_notes": "bad\x08back"}, course=c)
+        self.assert_mentions(r.combined, "exam_notes", "考情")
+        r = self.fail("round", "draft", obj=simple_paper("T17 控制符", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="正常设问",
+                 answer="bad\x08answer", rubric="R"),
+        ]), course=c)
+        self.assert_mentions(r.combined, "answer", "标答", "答案")
+
+        # Legal \n \r \t preserved verbatim in free text; course show returns complete data.
+        notes = "第一行\n第二行\t列\r第三行"
+        self.course_set({"exam_notes": notes}, course=c)
+        shown = self.course_show(course=c)["course"]
+        self.assertEqual(shown["exam_notes"], notes)
+        self.assertEqual(shown["preferences"], [])
+
+        # Math-region tab / CR produce non-fatal warnings with field locations.
+        math_tab = "$" + chr(9) + "heta$"   # single unescaped backslash -> TAB inside $...$
+        math_cr = "$a" + chr(13) + "b$"
+        payload = simple_paper("T17 数学告警", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="设问含 " + math_tab,
+                 answer="标答一", rubric="R1"),
+            part("q1.2", [pt_ref(pid, main=True)], prompt="设问二",
+                 answer="标答含 " + math_cr, rubric="R2"),
+        ])
+        d = self.draft(payload, course=c)
+        warnings = d.get("warnings")
+        self.assertIsInstance(warnings, list)
+        self.assertTrue(warnings, "expected warnings for TAB/CR inside math delimiters")
+        joined = "\n".join(str(w) for w in warnings)
+        self.assert_mentions(joined, "prompt", "设问", "q1.1")
+        self.assert_mentions(joined, "answer", "标答", "q1.2")
+        rid = norm_id(d["round_id"])
+        self.publish(rid, course=c)
+
+        # 粗心 with ability cause rejected (full coverage payload otherwise valid).
+        r = self.grade_fail(rid, [
+            gpart("q1.1", [res(pid, "粗心", ["计算", "原理"])], answer_text="a1", analysis_md="x"),
+            gpart("q1.2", [res(pid, "全对")], answer_text="a2", analysis_md="y"),
+        ], course=c)
+        self.assert_mentions(r.combined, "causes", "错因", "粗心")
+        self.assertEqual(self.db_grades(rid, course=c), [])
+        self.grade(rid, [
+            gpart("q1.1", [res(pid, "粗心", ["计算"])], answer_text="a1", analysis_md="x"),
+            gpart("q1.2", [res(pid, "全对")], answer_text="a2", analysis_md="y"),
+        ], course=c)
+
+        # preferences hard cap: 9th rejected and current full list returned; DB unchanged.
+        prefs = [f"偏好短句{i}" for i in range(1, 9)]
+        self.course_set({"preferences": prefs}, course=c)
+        r = self.fail("course", "set", obj={"preferences": prefs + ["第九条偏好"]}, course=c)
+        for pref in prefs:
+            self.assertIn(pref, r.combined, "rejection must return current full preferences")
+        self.assertEqual(self.course_show(course=c)["course"]["preferences"], prefs)
+
+        # Single item > 60 chars rejected too.
+        over_long = ["长" * 61]
+        r = self.fail("course", "set", obj={"preferences": over_long}, course=c)
+        self.assert_mentions(r.combined, "60", "偏好", "preferences")
+        self.assertEqual(self.course_show(course=c)["course"]["preferences"], prefs)
+
+    # ------------------------------------------------------------------
+    # A01
+    # ------------------------------------------------------------------
+    def test_A01_paper_list_gate_rejects_before_publish(self):
+        """A01: paper original-list gate rejects every malformed paper before publish; cross-part same point passes."""
+        def fresh(tag, specs):
+            course = self.tmp / f"a01_{tag}"
+            course.mkdir()
+            self.init_course(course=course)
+            ids = self.add_points(specs, course=course)
+            self.ok("round", "show", "--html", course=course)
+            return course, ids
+
+        def rejected(course, payload, needles, rid_hint=None):
+            root_before = sha256_file(self.root_page(course))
+            r = self.run_cli("round", "draft", obj=payload, use_file=True, course=course)
+            rid = None
+            if r.returncode == 0:
+                rid = norm_id(r.json()["round_id"])
+                r2 = self.run_cli("round", "publish", str(rid), course=course)
+                r = r2
+            self.assertNotEqual(r.returncode, 0, "malformed paper must be rejected\n" + fmt_cli(r))
+            self.assert_mentions(r.combined, *needles)
+            self.assertEqual(sha256_file(self.root_page(course)), root_before,
+                             "root page must stay unchanged on rejected publish")
+            rounds = self.db_rounds(course=course)
+            self.assertTrue(all(x["state"] != "待批改" for x in rounds),
+                            f"no pending round may exist after rejection: {rounds!r}")
+            if rid is not None:
+                row = self.db_round(rid, course=course)
+                self.assertEqual(row["state"], "草稿")
+                self.assertIsNone(row["publish_seq"])
+            return r
+
+        # 1) duplicate part key, same point
+        c1, (a1,) = fresh("dup_same", [point_spec("甲")])
+        rejected(c1, simple_paper("同键同点", [
+            part("q1.1", [pt_ref(a1, main=True)], prompt="一", answer="A", rubric="R"),
+            part("q1.1", [pt_ref(a1, main=True)], prompt="二", answer="B", rubric="R"),
+        ]), ("q1.1",))
+
+        # 2) duplicate part key, different points
+        c2, (a2, b2) = fresh("dup_diff", [point_spec("甲"), point_spec("乙")])
+        rejected(c2, simple_paper("同键异点", [
+            part("q1.1", [pt_ref(a2, main=True)], prompt="一", answer="A", rubric="R"),
+            part("q1.1", [pt_ref(b2, main=True)], prompt="二", answer="B", rubric="R"),
+        ]), ("q1.1",))
+
+        # 3) duplicate point inside same part, int vs p-prefixed id
+        c3, (a3,) = fresh("dup_point", [point_spec("甲")])
+        rejected(c3, simple_paper("同问重复点", [
+            part("q1.1", [pt_ref(a3, main=True), pt_ref(f"p{a3}", main=False)],
+                 prompt="一", answer="A", rubric="R"),
+        ]), ("q1.1", str(a3)))
+
+        # 4) empty association
+        c4, (a4,) = fresh("empty", [point_spec("甲")])
+        rejected(c4, simple_paper("空关联", [
+            part("q1.1", [], prompt="一", answer="A", rubric="R"),
+        ]), ("q1.1",))
+
+        # 5) dangling auxiliary point
+        c5, (a5,) = fresh("dangling", [point_spec("甲")])
+        rejected(c5, simple_paper("悬空辅点", [
+            part("q1.1", [pt_ref(a5, main=True), pt_ref(9999, main=False)],
+                 prompt="一", answer="A", rubric="R"),
+        ]), ("9999", "q1.1"))
+
+        # 6) pure auxiliary paper (no main point)
+        c6, (a6,) = fresh("pure_aux", [point_spec("甲")])
+        rejected(c6, simple_paper("纯辅测卷", [
+            part("q1.1", [pt_ref(a6, main=False)], prompt="一", answer="A", rubric="R"),
+        ]), ("主测", "is_main"))
+
+        # 7) auxiliary point split after draft
+        c7, (a7, b7) = fresh("split_after_draft", [point_spec("甲"), point_spec("乙")])
+        payload7 = simple_paper("建稿后辅点被拆", [
+            part("q1.1", [pt_ref(a7, main=True)], prompt="主测", answer="A", rubric="R"),
+            part("q1.2", [pt_ref(b7, main=False)], prompt="辅测", answer="B", rubric="R"),
+        ])
+        d7 = self.draft(payload7, course=c7)
+        rid7 = norm_id(d7["round_id"])
+        self.split_point(b7, [
+            {"name": "乙子1", "criteria": "验收1"},
+            {"name": "乙子2", "criteria": "验收2"},
+        ], course=c7)
+        root7_before = sha256_file(self.root_page(c7))
+        r7 = self.fail("round", "publish", str(rid7), course=c7)
+        self.assert_mentions(r7.combined, "q1.2")
+        self.assert_mentions(r7.combined, str(b7), f"p{b7}")
+        self.assertEqual(self.db_round(rid7, course=c7)["state"], "草稿")
+        self.assertIsNone(self.db_round(rid7, course=c7)["publish_seq"])
+        self.assertEqual(sha256_file(self.root_page(c7)), root7_before)
+
+        # 8) same point across different parts is legal and publishes.
+        c8, (a8,) = fresh("legal_cross", [point_spec("甲")])
+        d8 = self.draft(simple_paper("同点跨问合法", [
+            part("q1.1", [pt_ref(a8, main=True)], prompt="主测", answer="A", rubric="R"),
+            part("q1.2", [pt_ref(a8, main=False)], prompt="辅测", answer="B", rubric="R"),
+        ]), course=c8)
+        p8 = self.publish(norm_id(d8["round_id"]), course=c8)
+        self.assertEqual(p8["state"], "待批改")
+        self.assertEqual(p8["publish_seq"], 1)
+
+        # 9) existing pending round and root page stay unchanged on a rejected publish attempt.
+        cp = self.new_course("a01_pending_preserved")
+        pa, pb = self.add_points([point_spec("甲"), point_spec("乙")], course=cp)
+        ok_rid, _, _ = self.draft_and_publish(
+            single_point_paper("原待批轮", pa, main=True), course=cp)
+        root_hash = sha256_file(self.root_page(cp))
+        pending_row = self.db_round(ok_rid, course=cp)
+        bad_draft = self.draft(simple_paper("非法草稿", [
+            part("q1.1", [pt_ref(pa, main=True)], prompt="一", answer="A", rubric="R"),
+            part("q1.1", [pt_ref(pb, main=True)], prompt="二", answer="B", rubric="R"),
+        ]), course=cp)
+        bad_rid = norm_id(bad_draft["round_id"])
+        self.fail("round", "publish", str(bad_rid), course=cp)
+        self.assertEqual(sha256_file(self.root_page(cp)), root_hash)
+        self.assertEqual(self.db_round(ok_rid, course=cp), pending_row)
+        pending = [r for r in self.db_rounds(course=cp) if r["state"] == "待批改"]
+        self.assertEqual([r["id"] for r in pending], [ok_rid])
+        self.assertEqual(self.db_round(bad_rid, course=cp)["state"], "草稿")
+
+    # ------------------------------------------------------------------
+    # A02
+    # ------------------------------------------------------------------
+    def test_A02_local_regrade_closed_key_domain_and_shared_fields(self):
+        """A02: local regrade closed key domain; shared fields synced; other points/attachments/correction/is_main/times drift-free."""
+        c = self.new_course("a02")
+        a, b, cc, d = self.add_points([
+            point_spec("甲"), point_spec("乙"), point_spec("丙"), point_spec("卷外点"),
+        ], course=c)
+        ref1 = write_bytes(self.tmp / "a02_src" / "r1.png", unique_png_bytes(201))
+        ref2 = write_bytes(self.tmp / "a02_src" / "r2.jpg", unique_jpg_bytes(202))
+        payload = simple_paper("A02 轮", [
+            part("q1.1", [pt_ref(a, main=True), pt_ref(b, main=False)],
+                 prompt="多考点", answer="STD_Q11", rubric="RUB_Q11"),
+            part("q1.2", [pt_ref(cc, main=True)], prompt="单考点", answer="STD_Q12", rubric="RUB_Q12"),
+        ])
+        rid, _, _ = self.draft_and_publish(payload, course=c)
+        self.grade(rid, [
+            gpart("q1.1", [res(a, "全对"), res(b, "有错", ["原理"])],
+                  answer_text="ANS_Q11", answer_refs=[ref1.as_posix(), ref2.as_posix()],
+                  analysis_md="AN_Q11",
+                  correction={"rubric": "RUB_Q11_V2", "erratum": "ERR_Q11_V1"}),
+            gpart("q1.2", [res(cc, "有错", ["方法"])],
+                  answer_text="ANS_Q12", answer_refs=[ref1.as_posix()],
+                  analysis_md="AN_Q12"),
+        ], course=c)
+
+        snap0 = self.snapshot(c)
+        rows0 = db_rows_by_key(self.db_grades(rid, course=c))
+        round0 = self.db_round(rid, course=c)
+
+        def reject(parts, needles):
+            r = self.grade_fail(rid, parts, course=c)
+            self.assert_mentions(r.combined, *needles)
+            self.assertEqual(self.snapshot(c), snap0, "rejected local regrade must not change DB")
+
+        # non-paper existing point D (with p-prefix id normalization)
+        reject([{"part": "q1.1", "results": [
+            {"point_id": f"p{d}", "result": "全对", "causes": []},
+        ]}], (str(d), f"p{d}"))
+        # duplicate keys
+        reject([{"part": "q1.1", "results": [
+            {"point_id": a, "result": "全对", "causes": []},
+            {"point_id": a, "result": "全对", "causes": []},
+        ]}], ("q1.1", str(a), "重复", "duplicate"))
+        # auxiliary elevated to main
+        reject([{"part": "q1.1", "results": [
+            {"point_id": b, "result": "全对", "causes": [], "is_main": True},
+        ]}], (str(b), "is_main", "主", "辅"))
+        # result change without explicit causes
+        reject([{"part": "q1.1", "results": [
+            {"point_id": a, "result": "粗心"},
+        ]}], ("causes", "错因"))
+
+        # Valid: update shared answer_text + change one point B in multi-point part.
+        self.grade(rid, [{
+            "part": "q1.1",
+            "answer_text": "ANS_Q11_EDITED",
+            "results": [{"point_id": b, "result": "粗心", "causes": ["计算"]}],
+        }], course=c)
+        rows1 = db_rows_by_key(self.db_grades(rid, course=c))
+        self.assertEqual(set(rows1), set(rows0))
+        q11_rows = [rows1[("q1.1", a)], rows1[("q1.1", b)]]
+        for row in q11_rows:
+            self.assertEqual(row["answer_text"], "ANS_Q11_EDITED")
+            self.assertEqual(row["analysis_md"], "AN_Q11")  # omitted -> preserved
+        self.assertEqual(q11_rows[0]["answer_refs_json"], q11_rows[1]["answer_refs_json"])
+        self.assertEqual(q11_rows[0]["answer_refs_json"], rows0[("q1.1", a)]["answer_refs_json"])
+        self.assertEqual(rows1[("q1.1", a)]["result"], "全对")
+        self.assertEqual(rows1[("q1.1", b)]["result"], "粗心")
+        self.assertEqual(parse_json_col(rows1[("q1.1", b)]["causes_json"]), ["计算"])
+        self.assertEqual(int(rows1[("q1.1", a)]["is_main"]), 1)
+        self.assertEqual(int(rows1[("q1.1", b)]["is_main"]), 0)
+        self.assertEqual(int(rows1[("q1.1", a)]["is_objective"]), int(rows0[("q1.1", a)]["is_objective"]))
+        self.assertEqual(int(rows1[("q1.1", b)]["is_objective"]), int(rows0[("q1.1", b)]["is_objective"]))
+        # q1.2 untouched field-for-field
+        self.assertEqual(rows1[("q1.2", cc)], rows0[("q1.2", cc)])
+        # previous correction untouched
+        paper1 = json.loads(self.db_round(rid, course=c)["paper_json"])
+        p11 = find_part_dicts(paper1, "q1.1")[0]
+        self.assertEqual(json_text(p11), json_text(find_part_dicts(json.loads(round0["paper_json"]), "q1.1")[0]))
+        self.assertIn("ERR_Q11_V1", json_text(p11))
+        self.assertIn("RUB_Q11_V2", json_text(p11))
+        # round timestamps untouched
+        for col in ("publish_seq", "published_at", "graded_at", "created_at"):
+            self.assertEqual(self.db_round(rid, course=c)[col], round0[col])
+
+        # Single analysis_md change syncs all rows, leaves results untouched.
+        self.grade(rid, [{"part": "q1.1", "analysis_md": "AN_Q11_EDITED"}], course=c)
+        rows2 = db_rows_by_key(self.db_grades(rid, course=c))
+        for key in (("q1.1", a), ("q1.1", b)):
+            self.assertEqual(rows2[key]["analysis_md"], "AN_Q11_EDITED")
+            self.assertEqual(rows2[key]["result"], rows1[key]["result"])
+            self.assertEqual(rows2[key]["answer_text"], "ANS_Q11_EDITED")
+            self.assertEqual(rows2[key]["answer_refs_json"], rows1[key]["answer_refs_json"])
+        self.assertEqual(rows2[("q1.2", cc)], rows1[("q1.2", cc)])
+
+        # Single rubric correction on q1.2; earlier correction untouched.
+        self.grade(rid, [{"part": "q1.2", "correction": {
+            "rubric": "RUB_Q12_NEW", "erratum": "ERR_Q12_V1",
+        }}], course=c)
+        rows3 = db_rows_by_key(self.db_grades(rid, course=c))
+        self.assertEqual(rows3[("q1.2", cc)], rows1[("q1.2", cc)])
+        paper3 = json.loads(self.db_round(rid, course=c)["paper_json"])
+        p11_3 = find_part_dicts(paper3, "q1.1")[0]
+        p12_3 = find_part_dicts(paper3, "q1.2")[0]
+        self.assertEqual(json_text(p11_3), json_text(p11))
+        self.assertIn("RUB_Q12_NEW", json_text(p12_3))
+        self.assertIn("ERR_Q12_V1", json_text(p12_3))
+        self.assertIn("ERR_Q11_V1", json_text(p11_3))
+
+        # Shared-field consistency across rows of every part.
+        for part_key, row_list in (
+            ("q1.1", [rows3[("q1.1", a)], rows3[("q1.1", b)]]),
+            ("q1.2", [rows3[("q1.2", cc)]]),
+        ):
+            self.assertEqual(len({r["answer_text"] for r in row_list}), 1, part_key)
+            self.assertEqual(len({r["answer_refs_json"] for r in row_list}), 1, part_key)
+            self.assertEqual(len({r["analysis_md"] for r in row_list}), 1, part_key)
+        final_round = self.db_round(rid, course=c)
+        for col in ("publish_seq", "published_at", "graded_at", "created_at"):
+            self.assertEqual(final_round[col], round0[col])
+
+    # ------------------------------------------------------------------
+    # A04
+    # ------------------------------------------------------------------
+    def test_A04_point_and_round_state_machine_closed(self):
+        """A04: point/round state machine rejects illegal transitions atomically; legal withdraw then split inherits."""
+        # Course 1: point status closed states + split inheritance + delete referenced parent.
+        c1 = self.new_course("a04_points")
+        s_id, t_id = self.add_points([
+            point_spec("待拆父点", chapter="第4章 网络层", scope="考内", weight=3),
+            point_spec("普通点", chapter="第2章 数据链路", scope="考内", weight=1),
+        ], course=c1)
+        # Legal 有效 <-> 已停用
+        self.update_points([{"id": t_id, "status": "已停用"}], course=c1)
+        self.assertEqual(self.point(t_id, course=c1)["status"], "已停用")
+        self.update_points([{"id": t_id, "status": "有效"}], course=c1)
+        self.assertEqual(self.point(t_id, course=c1)["status"], "有效")
+        # Illegal write of 已拆分 via update
+        snap = self.snapshot(c1)
+        r = self.fail("point", "update", obj=[{"id": t_id, "status": "已拆分"}], course=c1)
+        self.assert_mentions(r.combined, "已拆分", "status", str(t_id))
+        self.assertEqual(self.snapshot(c1), snap)
+        self.assertEqual(self.point(t_id, course=c1)["status"], "有效")
+
+        # Legal split, children default-inherit chapter/scope/weight.
+        split_resp = self.split_point(s_id, [
+            {"name": "子点A", "criteria": "子点A验收"},
+            {"name": "子点B", "criteria": "子点B验收"},
+        ], course=c1)
+        self.assertEqual(norm_id(split_resp["parent_id"]), s_id)
+        self.assertIn("affected_clues", split_resp)
+        self.assertIn("parent_active_causes", split_resp)
+        children = norm_ids(split_resp["children"])
+        self.assertEqual(len(children), 2)
+        pts = self.points(course=c1)
+        self.assertEqual(pts[s_id]["status"], "已拆分")
+        for child in children:
+            cp = pts[child]
+            self.assertEqual(cp["chapter"], "第4章 网络层")
+            self.assertEqual(cp["scope"], "考内")
+            self.assertEqual(cp["weight"], 3)
+            self.assertEqual(norm_id(cp["split_from"]), s_id)
+            self.assertEqual(cp["status"], "有效")
+
+        # Cannot restore a split parent
+        snap = self.snapshot(c1)
+        r = self.fail("point", "update", obj=[{"id": s_id, "status": "有效"}], course=c1)
+        self.assert_mentions(r.combined, "已拆分", str(s_id), "status")
+        self.assertEqual(self.snapshot(c1), snap)
+        self.assertEqual(self.point(s_id, course=c1)["status"], "已拆分")
+
+        # Cannot delete parent referenced by split_from
+        r = self.fail("point", "delete", str(s_id), course=c1)
+        self.assert_mentions(r.combined, str(s_id), f"p{s_id}", "split_from", "引用")
+        self.assertIn(s_id, self.points(course=c1))
+
+        # Course 2: pending reference protects point; mixed batch atomic rollback; withdraw then split.
+        c2 = self.new_course("a04_pending")
+        a, b = self.add_points([point_spec("待批点A", chapter="第3章 传输层", weight=2),
+                                point_spec("待批点B")], course=c2)
+        rid, _, _ = self.draft_and_publish(single_point_paper("A04 待批轮", a, main=True), course=c2)
+        snap_pending = self.snapshot(c2)
+        r = self.fail("point", "update", obj=[{"id": a, "status": "已停用"}], course=c2)
+        self.assert_mentions(r.combined, str(a), "待批", "停用", "status")
+        self.assertEqual(self.snapshot(c2), snap_pending)
+        # move main point out of 考内 forbidden while pending
+        r = self.fail("point", "update", obj=[{"id": a, "scope": "了解"}], course=c2)
+        self.assert_mentions(r.combined, str(a), "考内", "scope", "待批")
+        self.assertEqual(self.snapshot(c2), snap_pending)
+        # mixed batch with 1 illegal item rolls back whole batch (B rename must not persist)
+        r = self.fail("point", "update", obj=[
+            {"id": b, "name": "B改名不应生效"},
+            {"id": a, "status": "已停用"},
+        ], course=c2)
+        self.assert_mentions(r.combined, str(a), "待批", "停用", "status")
+        self.assertEqual(self.snapshot(c2), snap_pending)
+        self.assertEqual(self.point(b, course=c2)["name"], "待批点B")
+
+        # Legal withdraw (delete 待批改) then split succeeds with inherited attributes.
+        self.delete_round(rid, course=c2)
+        split2 = self.split_point(a, [
+            {"name": "A子1", "criteria": "验收A1"},
+            {"name": "A子2", "criteria": "验收A2"},
+        ], course=c2)
+        children2 = norm_ids(split2["children"])
+        pts2 = self.points(course=c2)
+        self.assertEqual(pts2[a]["status"], "已拆分")
+        for child in children2:
+            self.assertEqual(pts2[child]["chapter"], "第3章 传输层")
+            self.assertEqual(pts2[child]["scope"], "考内")
+            self.assertEqual(pts2[child]["weight"], 2)
+
+        # Course 3: repeated publish on an already-graded round rejected.
+        c3 = self.new_course("a04_publish")
+        [x] = self.add_points([point_spec("已批点")], course=c3)
+        rid3, _, _ = self.draft_and_publish(single_point_paper("A04 已批轮", x, main=True), course=c3)
+        self.grade(rid3, [gpart("q1.1", [res(x, "全对")], answer_text="a", analysis_md="ok")], course=c3)
+        before3 = self.db_round(rid3, course=c3)
+        r = self.fail("round", "publish", str(rid3), course=c3)
+        self.assert_mentions(r.combined, "已批改", "草稿", "state")
+        self.assertEqual(self.db_round(rid3, course=c3), before3)
+
+    # ------------------------------------------------------------------
+    # A09
+    # ------------------------------------------------------------------
+    def test_A09_cross_session_regrade_and_mistakes_export(self):
+        """A09: after deleting source images, show --for-grade restores two answer pages; regrade; exports consistent."""
+        c = self.new_course("a09")
+        a, d = self.add_points([
+            point_spec("跨会话考点A", criteria="CRITERIA_MARKER_A09 能独立完成验收"),
+            point_spec("错题导出考点D"),
+        ], course=c)
+        src_dir = self.tmp / "a09_src"
+        p1_bytes = unique_png_bytes(901)
+        p2_bytes = unique_jpg_bytes(902)
+        p1 = write_bytes(src_dir / "ans_page1.png", p1_bytes)
+        p2 = write_bytes(src_dir / "ans_page2.jpg", p2_bytes)
+
+        r1_payload = simple_paper("A09 第1轮", [
+            part("q1.1", [pt_ref(a, main=True)], prompt="A09_PROMPT_Q11",
+                 answer="EFFECTIVE_STD_ANSWER_A09", rubric="RUB_A09"),
+            part("q1.2", [pt_ref(d, main=True)], prompt="A09_PROMPT_Q12",
+                 answer="STD_ANSWER_D09", rubric="RUB_D09"),
+        ])
+        r1, _, _ = self.draft_and_publish(r1_payload, course=c)
+        self.grade(r1, [
+            gpart("q1.1", [res(a, "有错", ["方法"])],
+                  answer_text="ORIGINAL_ANSWER_X_A09",
+                  answer_refs=[p1.as_posix(), p2.as_posix()],
+                  analysis_md="ANALYSIS_ORIGINAL_A09"),
+            gpart("q1.2", [res(d, "全对")],
+                  answer_text="ANSWER_Q12_A09", analysis_md="AN_Q12_A09"),
+        ], course=c)
+        shutil.rmtree(src_dir)
+
+        # New session: restore evidence solely from round show <id> --for-grade.
+        shown = self.show(r1, "--for-grade", course=c)
+        dump = json_text(shown)
+        self.assertIn("ORIGINAL_ANSWER_X_A09", dump)
+        self.assertIn("EFFECTIVE_STD_ANSWER_A09", dump)
+        self.assertIn("CRITERIA_MARKER_A09", dump)
+        eg = shown.get("existing_grades") or []
+        q11 = [r for r in eg if (r.get("part_key") or r.get("part")) == "q1.1"]
+        self.assertTrue(q11, f"show --for-grade missing q1.1 grades: {eg!r}")
+        refs = grade_row_value(q11[0], "answer_refs")
+        if isinstance(refs, str):
+            refs = parse_json_col(refs)
+        self.assertEqual(len(refs or []), 2, f"two answer pages expected: {refs!r}")
+        for name in refs:
+            self.assertTrue((self.assets_dir(c) / name).is_file(), f"asset {name} unreadable")
+
+        # Local regrade without resending answer_text/refs (restored via show).
+        before_round = self.db_round(r1, course=c)
+        before_row = db_rows_by_key(self.db_grades(r1, course=c))[("q1.1", a)]
+        self.grade(r1, [{
+            "part": "q1.1",
+            "analysis_md": "REGRADE_ANALYSIS_Y_A09",
+            "results": [{"point_id": a, "result": "粗心", "causes": ["计算"]}],
+        }], course=c)
+        after_row = db_rows_by_key(self.db_grades(r1, course=c))[("q1.1", a)]
+        self.assertEqual(after_row["analysis_md"], "REGRADE_ANALYSIS_Y_A09")
+        self.assertEqual(after_row["answer_text"], "ORIGINAL_ANSWER_X_A09")
+        self.assertEqual(after_row["answer_refs_json"], before_row["answer_refs_json"])
+        self.assertEqual(after_row["result"], "粗心")
+        self.assertEqual(parse_json_col(after_row["causes_json"]), ["计算"])
+        after_round = self.db_round(r1, course=c)
+        for col in ("publish_seq", "published_at", "graded_at"):
+            self.assertEqual(after_round[col], before_round[col])
+
+        # views/r1.html still has both answer pages inline and matches regraded evidence.
+        view_txt = self.view_page(r1, c).read_text(encoding="utf-8")
+        for marker in ("ORIGINAL_ANSWER_X_A09", "REGRADE_ANALYSIS_Y_A09",
+                       "EFFECTIVE_STD_ANSWER_A09", "错因：计算"):
+            self.assertIn(marker, view_txt)
+        decoded = decoded_images(parse_html(view_txt))
+        self.assertIn(p1_bytes, decoded)
+        self.assertIn(p2_bytes, decoded)
+
+        # r2 resolves point A; r3 adds an unresolved mistake on D.
+        r2, _, _ = self.draft_and_publish(
+            single_point_paper("A09 第2轮", a, main=True, objective=False), course=c)
+        self.grade(r2, [gpart("q1.1", [res(a, "全对")], answer_text="r2答", analysis_md="ok")], course=c)
+        self.assert_point(a, course=c, state="已过", active_causes=[])
+        r3_payload = simple_paper("A09 第3轮", [
+            part("q1.1", [pt_ref(d, main=True)], prompt="A09_R3_PROMPT",
+                 answer="STD_D09_R3", rubric="RUB_D09_R3"),
+        ])
+        r3, _, _ = self.draft_and_publish(r3_payload, course=c)
+        self.grade(r3, [gpart("q1.1", [res(d, "有错", ["原理"])],
+                              answer_text="MISTAKE_ANSWER_D09_MARKER",
+                              analysis_md="MISTAKE_ANALYSIS_D09_MARKER")], course=c)
+
+        # export feedback: vertical markdown (no 3-column table), consistent evidence.
+        fb = self.export_text("feedback", "--round", str(r1), course=c)
+        for marker in ("A09_PROMPT_Q11", "ORIGINAL_ANSWER_X_A09",
+                       "REGRADE_ANALYSIS_Y_A09", "EFFECTIVE_STD_ANSWER_A09"):
+            self.assertIn(marker, fb, f"feedback missing {marker}")
+        self.assertIsNone(re.search(r"^\s*\|.*\|.*\|.*\|\s*$", fb, flags=re.M),
+                          "feedback must use vertical blocks, never a 3-column table")
+
+        # export mistakes default: only currently unresolved mistakes (r3), not resolved r1.
+        mk_default = self.export_text("mistakes", course=c)
+        self.assertIn("MISTAKE_ANSWER_D09_MARKER", mk_default)
+        self.assertIn("MISTAKE_ANALYSIS_D09_MARKER", mk_default)
+        self.assertNotIn("ORIGINAL_ANSWER_X_A09", mk_default,
+                         "resolved r1 mistake must not appear in default mistakes export")
+        self.assertNotIn("REGRADE_ANALYSIS_Y_A09", mk_default)
+
+        mk_all = self.export_text("mistakes", "--all", course=c)
+        for marker in ("MISTAKE_ANSWER_D09_MARKER", "MISTAKE_ANALYSIS_D09_MARKER",
+                       "ORIGINAL_ANSWER_X_A09", "REGRADE_ANALYSIS_Y_A09",
+                       "EFFECTIVE_STD_ANSWER_A09"):
+            self.assertIn(marker, mk_all, f"mistakes --all missing {marker}")
+
+        # mistakes --html writes views/mistakes.html as full inline page.
+        self.ok("export", "mistakes", "--html", course=c)
+        mhtml = self.course / "_agent" / "prep" / "views" / "mistakes.html"
+        self.assertTrue(mhtml.is_file())
+        mraw = mhtml.read_text(encoding="utf-8")
+        self.assertIn("MISTAKE_ANSWER_D09_MARKER", mraw)
+        mdom = parse_html(mraw)
+        self.assertIsNotNone(find_meta_csp(mdom))
+        self.assertGreater(len(all_scripts_text(mdom)), 20000)
+
+    # ------------------------------------------------------------------
+    # A10
+    # ------------------------------------------------------------------
+    def test_A10_guide_examples_end_to_end_from_empty_db(self):
+        """A10: feed guide --json examples verbatim from an empty DB through the entire flow."""
+        c = self.new_course("a10")
+
+        guide_objs = {}
+        for args in (("guide", "--json"), ("guide", "init", "--json"),
+                     ("guide", "practice", "--json"), ("guide", "grade", "--json")):
+            guide_objs[" ".join(args)] = self.ok_json(*args, course=c)
+
+        roots = []
+
+        def collect_examples(o):
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    if k == "examples":
+                        roots.append(v)
+                    else:
+                        collect_examples(v)
+            elif isinstance(o, list):
+                for x in o:
+                    collect_examples(x)
+
+        for obj in guide_objs.values():
+            collect_examples(obj)
+        if not roots:
+            roots = list(guide_objs.values())
+
+        point_cands, draft_cands, grade_cands = [], [], []
+
+        def scan(o):
+            if isinstance(o, dict):
+                if isinstance(o.get("questions"), list) and "title" in o:
+                    draft_cands.append(o)
+                parts_o = o.get("parts")
+                if (isinstance(parts_o, list) and parts_o
+                        and all(isinstance(p, dict) and "part" in p for p in parts_o)
+                        and any("result" in p or "results" in p for p in parts_o)):
+                    grade_cands.append(o)
+                for v in o.values():
+                    scan(v)
+            elif isinstance(o, list):
+                if (o and all(isinstance(x, dict) and "name" in x and "chapter" in x
+                              and any(k in x for k in ("criteria", "scope", "weight"))
+                              and "questions" not in x and "part" not in x and "content" not in x
+                              for x in o)):
+                    point_cands.append(o)
+                for x in o:
+                    scan(x)
+
+        for root in roots:
+            scan(root)
+
+        def unique(items):
+            seen, out = set(), []
+            for item in items:
+                key = json.dumps(item, ensure_ascii=False, sort_keys=True)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(item)
+            return out
+
+        point_cands = unique(point_cands)
+        draft_cands = unique(draft_cands)
+        grade_cands = unique(grade_cands)
+        self.assertTrue(point_cands, f"guide JSON has no point import example: {json_text(guide_objs)[:2000]}")
+        self.assertTrue(draft_cands, f"guide JSON has no round draft example: {json_text(guide_objs)[:2000]}")
+        self.assertTrue(grade_cands, f"guide JSON has no round grade example: {json_text(guide_objs)[:2000]}")
+
+        points_example = point_cands[0]
+        draft_cands = sorted(
+            draft_cands,
+            key=lambda d: sum(len(q.get("parts", [])) for q in d.get("questions", [])),
+            reverse=True,
+        )
+        draft_example = draft_cands[0]
+
+        expected_keys = set()
+        paper_part_points = {}
+        for q in draft_example.get("questions", []):
+            for p in q.get("parts", []):
+                pkey = p.get("key")
+                pids = [norm_id(x["point_id"]) for x in p.get("points", [])
+                        if isinstance(x, dict) and "point_id" in x]
+                paper_part_points[pkey] = pids
+                for pid in pids:
+                    expected_keys.add((pkey, pid))
+
+        draft_point_ids = {pid for pids in paper_part_points.values() for pid in pids}
+        if draft_point_ids:
+            need = max(draft_point_ids)
+            viable = [lst for lst in point_cands if len(lst) >= need]
+            if viable:
+                points_example = viable[0]
+
+        def submitted_keys(g):
+            keys = set()
+            for p in g.get("parts", []):
+                pk = p.get("part")
+                if isinstance(p.get("results"), list):
+                    for rr in p["results"]:
+                        if isinstance(rr, dict) and "point_id" in rr:
+                            keys.add((pk, norm_id(rr["point_id"])))
+                elif "result" in p:
+                    pids = paper_part_points.get(pk, [])
+                    if len(pids) == 1:
+                        keys.add((pk, pids[0]))
+            return keys
+
+        def has_correction(g):
+            return any(isinstance(p, dict) and "correction" in p for p in g.get("parts", []))
+
+        full = [g for g in grade_cands if submitted_keys(g) == expected_keys]
+        first_cands = [g for g in full if not has_correction(g)] or full
+        self.assertTrue(first_cands, f"guide has no full-coverage first grade example; expected={expected_keys}")
+        first_grade = first_cands[0]
+        regrade_cands = [
+            g for g in grade_cands
+            if g is not first_grade
+            and (has_correction(g) or submitted_keys(g) != expected_keys)
+        ]
+        if not regrade_cands:
+            regrade_cands = [g for g in grade_cands if g != first_grade]
+        self.assertTrue(regrade_cands, "guide has no local regrade example")
+        regrade = next((g for g in regrade_cands if has_correction(g)), regrade_cands[0])
+
+        # Create any missing *relative* media files referenced by samples inside the temp course.
+        def prepare_relative_media(obj):
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k in ("images", "answer_refs"):
+                        vals = v if isinstance(v, list) else [v]
+                        for val in vals:
+                            if (isinstance(val, str) and val
+                                    and not val.startswith(("http://", "https://", "data:"))):
+                                p = Path(val)
+                                if not p.is_absolute() and not p.exists():
+                                    write_bytes(c / p, unique_png_bytes(1))
+                    else:
+                        prepare_relative_media(v)
+            elif isinstance(obj, list):
+                for x in obj:
+                    prepare_relative_media(x)
+
+        prepare_relative_media(draft_example)
+        prepare_relative_media(first_grade)
+        prepare_relative_media(regrade)
+
+        # 1) point import (stdin)
+        imp = self.ok_json("point", "import", obj=points_example, use_file=False, course=c)
+        imported = norm_ids(imp["imported"])
+        self.assertEqual(len(imported), len(points_example))
+        self.assertEqual(len(set(imported)), len(imported))
+        self.assertTrue(all(x > 0 for x in imported))
+        self.assertIn("warnings", imp)
+        self.assertTrue(draft_point_ids <= set(imported),
+                        f"guide draft references ids {draft_point_ids} not in imported {imported}")
+
+        # 2) round draft (--file) verbatim
+        d = self.draft(draft_example, use_file=True, course=c)
+        rid = norm_id(d["round_id"])
+        part_keys = [str(k) for k in paper_part_points if k is not None]
+        self.assertTrue(set(part_keys) <= set(str(x) for x in d["parts"]),
+                        f"draft returned parts {d['parts']} missing keys {part_keys}")
+        reminder = d.get("reminder", "")
+        for pk in part_keys:
+            self.assertIn(pk, reminder, f"reminder must list part key {pk}")
+        self.assertIn("验算", reminder)
+
+        # 3) publish
+        pub = self.publish(rid, course=c)
+        self.assertEqual(pub["publish_seq"], 1)
+        self.assertRegex(pub["published_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertEqual(pub["root_page"], "练习.html")
+        self.assertTrue(self.root_page(c).is_file())
+
+        # 4) first grade verbatim
+        g1 = self.ok_json("round", "grade", str(rid), obj=first_grade, use_file=False, course=c)
+        self.assertEqual(g1.get("state"), "已批改")
+        self.assertEqual(str(g1.get("view_page", "")).replace("\\", "/"),
+                         f"_agent/prep/views/r{rid}.html")
+        self.assertTrue(g1.get("root_updated"))
+        self.assertTrue(self.view_page(rid, c).is_file())
+        rows_after_first = self.db_grades(rid, course=c)
+        self.assertEqual(len(rows_after_first), len(expected_keys))
+        round_after_first = self.db_round(rid, course=c)
+
+        # 5) local regrade verbatim
+        gr = self.ok_json("round", "grade", str(rid), obj=regrade, use_file=True, course=c)
+        self.assertEqual(gr.get("state"), "已批改")
+        round_after_regrade = self.db_round(rid, course=c)
+        for col in ("publish_seq", "published_at", "graded_at", "created_at"):
+            self.assertEqual(round_after_regrade[col], round_after_first[col])
+
+        # 6) draft update re-verification reminder
+        d2 = self.draft(draft_example, use_file=False, course=c)
+        rid2 = norm_id(d2["round_id"])
+        modified = copy.deepcopy(draft_example)
+        first_part = modified["questions"][0]["parts"][0]
+        first_part["prompt"] = str(first_part.get("prompt", "")) + "（改稿修订）"
+        upd = self.ok_json("round", "update", str(rid2), obj=modified, use_file=True, course=c)
+        self.assertEqual(upd.get("state"), "草稿")
+        upd_reminder = upd.get("reminder", "")
+        for pk in part_keys:
+            self.assertIn(pk, upd_reminder, f"update reminder must list part key {pk}")
+        self.assertRegex(upd_reminder, r"重验|重新.{0,6}验",
+                         f"update reminder must prompt re-verification: {upd_reminder!r}")
+        self.assertIn("（改稿修订）", self.db_round(rid2, course=c)["paper_json"])
+
+    # ------------------------------------------------------------------
+    # A11
+    # ------------------------------------------------------------------
+    def test_A11_withdraw_round_and_page_recovery(self):
+        """A11: withdraw/fallback, pending --html paper-only, failed write + no-arg show --html empty page, draft rejected."""
+        # Part 1: new pending round root; delete falls back to old graded review.
+        c1 = self.new_course("a11_a")
+        [pid] = self.add_points([point_spec("撤卷考点", weight=2)], course=c1)
+        r1, _, _ = self.draft_and_publish(simple_paper("A11 R1 标题", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="R1 设问",
+                 answer="R1_ANSWER_MARKER", rubric="R1_RUBRIC"),
+        ]), course=c1)
+        self.grade(r1, [gpart("q1.1", [res(pid, "全对")],
+                              answer_text="R1_USER_ANSWER_MARKER",
+                              analysis_md="R1_ANALYSIS_MARKER")], course=c1)
+        self.assertTrue(self.view_page(r1, c1).is_file())
+        self.assertIn("R1_USER_ANSWER_MARKER", html_text(self.view_page(r1, c1)))
+
+        d2 = self.draft(simple_paper("A11 R2 标题", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="R2_PENDING_PROMPT",
+                 answer="R2_ANS_SENTINEL", rubric="R2_RUB_SENTINEL"),
+        ]), course=c1)
+        r2 = norm_id(d2["round_id"])
+        self.publish(r2, course=c1)
+        root1 = self.root_page(c1)
+        txt = root1.read_text(encoding="utf-8")
+        self.assertIn("R2_PENDING_PROMPT", txt)
+        self.assertNotIn("R2_ANS_SENTINEL", txt)
+
+        # Pending --html rebuilds paper only, no answer leak, no r2 view page.
+        self.ok("round", "show", str(r2), "--html", course=c1)
+        txt = root1.read_text(encoding="utf-8")
+        self.assertIn("R2_PENDING_PROMPT", txt)
+        self.assertNotIn("R2_ANS_SENTINEL", txt)
+        self.assertNotIn("R2_RUB_SENTINEL", txt)
+        self.assertFalse(self.view_page(r2, c1).exists())
+
+        delr = self.delete_round(r2, course=c1)
+        self.assertEqual(norm_id(delr["deleted"]), r2)
+        self.assertEqual(norm_id(delr["root_round_id"]), r1)
+        txt = root1.read_text(encoding="utf-8")
+        self.assertIn("A11 R1 标题", txt)
+        self.assertIn("R1_USER_ANSWER_MARKER", txt)
+        self.assertNotIn("A11 R2 标题", txt)
+        self.assertNotIn("R2_ANS_SENTINEL", txt)
+        self.assertTrue(self.view_page(r1, c1).is_file())
+        self.assertEqual(html_text(self.view_page(r1, c1)).count("R1_ANSWER_MARKER") >= 1, True)
+        dom_fb = parse_html(txt)
+        self.assertIsNotNone(find_by_id(dom_fb, "filter-select"))
+        self.assertIsNotNone(find_by_id(dom_fb, "switcher"))
+
+        # Part 2: failed root render after withdrawing the only active round -> no-arg show --html.
+        c2 = self.new_course("a11_b")
+        [pid2] = self.add_points([point_spec("唯一活跃考点")], course=c2)
+        rb, _, _ = self.draft_and_publish(simple_paper("A11 唯一活跃轮", [
+            part("q1.1", [pt_ref(pid2, main=True)], prompt="唯一轮设问",
+                 answer="UNIQUE_ANS_SENTINEL", rubric="UNIQUE_RUB_SENTINEL"),
+        ]), course=c2)
+        root2 = self.root_page(c2)
+        self.assertTrue(root2.is_file())
+        root2.unlink()
+        root2.mkdir()  # force os.replace onto a directory to fail after DB commit
+
+        r = self.run_cli("round", "delete", str(rb), course=c2)
+        self.assertNotEqual(r.returncode, 0, "delete must report page write failure\n" + fmt_cli(r))
+        self.assertIn("--html", r.stderr)
+        self.assertRegex(r.stderr, r"round\s+show")
+        self.assertEqual(self.db_rounds(course=c2), [], "round deletion must already be committed")
+
+        root2.rmdir()
+        rec = self.ok_json("round", "show", "--html", course=c2)
+        self.assertEqual(rec.get("root_page"), "练习.html")
+        self.assertIsNone(rec.get("round_id"))
+        self.assertTrue(root2.is_file())
+        raw = root2.read_text(encoding="utf-8")
+        dom_empty = parse_html(raw)
+        self.assertIsNotNone(dom_empty.find(cls="empty-state"), "empty-state page expected")
+        self.assertIn("待开练", raw)
+        self.assertNotIn("UNIQUE_ANS_SENTINEL", raw)
+        self.assertNotIn("UNIQUE_RUB_SENTINEL", raw)
+
+        # Draft --html is rejected and root page untouched.
+        d3 = self.draft(simple_paper("A11 草稿轮", [
+            part("q1.1", [pt_ref(pid2, main=True)], prompt="草稿设问",
+                 answer="DRAFT_ANS", rubric="DRAFT_RUB"),
+        ]), course=c2)
+        r3 = norm_id(d3["round_id"])
+        root2_bytes = root2.read_bytes()
+        r = self.fail("round", "show", str(r3), "--html", course=c2)
+        self.assert_mentions(r.combined, "草稿")
+        self.assertEqual(root2.read_bytes(), root2_bytes)
+
+    # ------------------------------------------------------------------
+    # A12
+    # ------------------------------------------------------------------
+    def test_A12_export_out_path_protection(self):
+        """A12: --out refuses raw/, 练习.html, prep.db, views/ (+ equivalents); --html/--out exclusive; legal path works."""
+        c = self.new_course("a12")
+        [pid] = self.add_points([point_spec("导出保护考点")], course=c)
+        self.course_set({"plan_md": "PLAN_MD_A12 计划正文"}, course=c)
+        rid, _, _ = self.draft_and_publish(simple_paper("A12 轮", [
+            part("q1.1", [pt_ref(pid, main=True)], prompt="导出设问",
+                 answer="STD_A12", rubric="RUB_A12"),
+        ]), course=c)
+        self.grade(rid, [gpart("q1.1", [res(pid, "有错", ["方法"])],
+                               answer_text="USER_A12", analysis_md="AN_A12")], course=c)
+
+        raw_dir = c / "raw"
+        raw_dir.mkdir()
+        raw_file = raw_dir / "x.md"
+        raw_file.write_bytes(b"RAW_ORIGINAL_SENTINEL\r\n")
+
+        root = self.root_page(c)
+        db = db_path(c)
+        view1 = self.view_page(rid, c)
+        self.assertTrue(raw_file.is_file() and root.is_file() and db.is_file() and view1.is_file())
+
+        protected_files = [raw_file, root, db, view1]
+        hashes_before = {p: sha256_file(p) for p in protected_files}
+        raw_tree_before = tree_hashes(raw_dir)
+        views_tree_before = tree_hashes(c / "_agent" / "prep" / "views")
+        assets_tree_before = tree_hashes(self.assets_dir(c))
+        root_files_before = {
+            p.name: sha256_file(p) for p in c.iterdir() if p.is_file()
+        }
+
+        targets = [
+            ("raw/x.md", "points"),
+            ("./raw/../raw/x.md", "plan"),
+            (raw_file.as_posix(), "feedback"),
+            ("raw/new_file.md", "points"),
+            ("练习.html", "points"),
+            ("./练习.html", "plan"),
+            (root.as_posix(), "feedback"),
+            ("_agent/prep/prep.db", "points"),
+            (db.as_posix(), "plan"),
+            ("_agent/prep/views/r1.html", "feedback"),
+            ("_agent/prep/views/../views/r1.html", "points"),
+            (view1.as_posix(), "plan"),
+            ("_agent/prep/views/new_page.html", "points"),
+            ("_agent/prep/assets/new_asset.bin", "plan"),
+        ]
+        for target, kind in targets:
+            with self.subTest(export=kind, target=target):
+                if kind == "points":
+                    args = ["export", "points", "--out", target]
+                elif kind == "plan":
+                    args = ["export", "plan", "--out", target]
+                else:
+                    args = ["export", "feedback", "--round", str(rid), "--out", target]
+                r = self.run_cli(*args, course=c, cwd=c)
+                self.assertNotEqual(r.returncode, 0,
+                                    f"protected --out {target!r} must be rejected\n" + fmt_cli(r))
+                self.assertTrue(r.stderr.strip(), "rejection must explain on stderr\n" + fmt_cli(r))
+
+        for p, h in hashes_before.items():
+            self.assertEqual(sha256_file(p), h, f"protected file mutated: {p}")
+        self.assertEqual(tree_hashes(raw_dir), raw_tree_before)
+        self.assertEqual(tree_hashes(c / "_agent" / "prep" / "views"), views_tree_before)
+        self.assertEqual(tree_hashes(self.assets_dir(c)), assets_tree_before)
+        root_files_after = {p.name: sha256_file(p) for p in c.iterdir() if p.is_file()}
+        self.assertEqual(root_files_after, root_files_before)
+
+        # --html and --out are mutually exclusive; target file untouched.
+        mutual = self.tmp / "mutual_out.md"
+        mutual.write_bytes(b"MUTUAL_SENTINEL\n")
+        mutual_hash = sha256_file(mutual)
+        r = self.fail("export", "mistakes", "--html", "--out", str(mutual), course=c, cwd=c)
+        self.assert_mentions(r.combined, "--html", "--out", "互斥")
+        self.assertEqual(sha256_file(mutual), mutual_hash)
+
+        # Legal custom paths succeed (absolute outside course + explicit subdir path).
+        legal_dir = self.tmp / "legal_exports"
+        legal_dir.mkdir()
+        legal_cases = [
+            (["export", "points", "--out", str(legal_dir / "points.md")], legal_dir / "points.md"),
+            (["export", "plan", "--out", str(legal_dir / "plan.md")], legal_dir / "plan.md"),
+            (["export", "feedback", "--round", str(rid), "--out", str(legal_dir / "feedback.md")],
+             legal_dir / "feedback.md"),
+            (["export", "mistakes", "--out", str(legal_dir / "mistakes.md")], legal_dir / "mistakes.md"),
+        ]
+        for args, out_path in legal_cases:
+            self.ok(*args, course=c, cwd=c)
+            self.assertTrue(out_path.is_file(), f"legal export not written: {out_path}")
+            self.assertGreater(out_path.stat().st_size, 0, f"legal export empty: {out_path}")
+        self.assertIn("导出保护考点", (legal_dir / "points.md").read_text(encoding="utf-8"))
+        self.assertIn("PLAN_MD_A12", (legal_dir / "plan.md").read_text(encoding="utf-8"))
+
+        # Protected files still intact after legal exports.
+        for p, h in hashes_before.items():
+            self.assertEqual(sha256_file(p), h, f"protected file mutated after legal exports: {p}")
+
+    # ------------------------------------------------------------------
+    # A13
+    # ------------------------------------------------------------------
+    def test_A13_large_corpus_status_json_and_course_show_full(self):
+        """A13: >50 point corpus; status --json/course show untruncated; resolving clue syncs open_clues."""
+        c = self.new_course("a13", course_name="规模课程 408")
+        notes = "头部考情说明。" + ("客观考情条目。" * 160) + " EXAM_NOTES_TAIL_MARKER_ZZZ"
+        prefs = [f"偏好短句第{i}条" for i in range(1, 9)]
+        plan = "第1周 基础\n" + ("周计划安排。" * 120) + " PLAN_TAIL_MARKER_YYY"
+        self.course_set({"exam_notes": notes, "preferences": prefs, "plan_md": plan}, course=c)
+
+        chapters = [f"第{i}章 章节{i}" for i in range(1, 7)]
+        weights = [3, 2, 1]
+        specs = []
+        for i in range(1, 61):
+            if i <= 54:
+                scope = "考内"
+            elif i <= 57:
+                scope = "了解"
+            else:
+                scope = "不考"
+            name = "POINT_TAIL_MARKER_LAST" if i == 54 else f"规模知识点_{i:02d}"
+            specs.append(point_spec(
+                name, chapter=chapters[(i - 1) % 6], scope=scope,
+                weight=weights[(i - 1) % 3], criteria=f"验收标准 {i:02d}",
+            ))
+        ids = self.add_points(specs, use_file=True, course=c)
+        self.assertEqual(len(ids), 60)
+        self.assertEqual(len(set(ids)), 60)
+        tail_pid = ids[53]  # 54th point: last 考内 point
+
+        # Verify derived expectations from the 60 specs.
+        expected_weight = {w: {"passed": 0, "total": 0} for w in ("3", "2", "1")}
+        expected_chapter = {}
+        kaonei = 0
+        for spec in specs:
+            if spec["scope"] == "考内":
+                kaonei += 1
+                expected_weight[str(spec["weight"])]["total"] += 1
+                expected_chapter[spec["chapter"]] = expected_chapter.get(spec["chapter"], 0) + 1
+        self.assertEqual(kaonei, 54)
+
+        clue_items = [
+            {"content": f"未关线索第{i:02d}条", "chapter": chapters[(i - 1) % 6],
+             "source": "材料核对"}
+            for i in range(1, 13)
+        ]
+        clue_items.append({"content": "CLUE_TAIL_MARKER_UNRESOLVED", "chapter": "第6章 章节6"})
+        clue_ids = self.clue_add(clue_items, use_file=True, course=c)
+        self.assertEqual(len(clue_ids), 13)
+        resolve_ids = self.clue_add(
+            [{"content": "CLUE_TO_RESOLVE_MARKER", "chapter": "第6章 未学章"}],
+            use_file=True, course=c)
+        self.assertEqual(len(resolve_ids), 1)
+        resolve_cid = resolve_ids[0]
+
+        st_before = self.status(course=c)
+        open_before = st_before.get("open_clues") or []
+        self.assertEqual(len(open_before), 14)
+        self.assertTrue(contains_marker(open_before, "CLUE_TO_RESOLVE_MARKER"))
+
+        resolved = self.clue_resolve([{"id": resolve_cid, "resolution": "已学完该章并核销"}],
+                                     use_file=True, course=c)
+        self.assertEqual(resolved, [resolve_cid])
+
+        st = self.status(course=c)
+        self.assertIs(st.get("initialized"), True)
+        self.assertIsInstance(st.get("reminder"), str)
+        self.assertIn("闭卷", st["reminder"])
+        course_info = st["course"]
+        self.assertEqual(course_info["name"], "规模课程 408")
+        self.assertEqual(course_info["exam_date"], "2026-12-20")
+        self.assertEqual(course_info["exam_notes"], notes)
+        self.assertEqual(course_info["preferences"], prefs)
+        self.assertIs(course_info["has_plan"], True)
+
+        cov = st["coverage"]
+        self.assertEqual(cov["passed"], 0)
+        self.assertEqual(cov["total"], 54)
+        self.assertEqual(cov["ratio"], 0)
+        self.assertEqual(cov["by_weight"], expected_weight)
+        got_chapters = {entry["chapter"]: entry for entry in cov["by_chapter"]}
+        self.assertEqual(set(got_chapters), set(expected_chapter))
+        for ch, total in expected_chapter.items():
+            self.assertEqual(got_chapters[ch]["total"], total, ch)
+            self.assertEqual(got_chapters[ch]["passed"], 0, ch)
+
+        queues = st["queues"]
+        self.assertEqual(len(queues["untested"]), 54)
+        self.assertIn(tail_pid, ids_of_queue(queues["untested"]))
+        tail_item = next(x for x in queues["untested"] if norm_id(x) == tail_pid)
+        self.assertEqual(tail_item.get("name"), "POINT_TAIL_MARKER_LAST")
+        self.assertEqual(queues["retest"], [])
+        self.assertEqual(queues["preliminary"], [])
+        self.assertEqual(queues["passed_with_slip"], [])
+        self.assertEqual(st["passed_points"], [])
+        self.assertIsNone(st["active_round"])
+        self.assertEqual(st["draft_rounds"], [])
+
+        open_clues = st["open_clues"]
+        self.assertEqual(len(open_clues), 13)
+        self.assertTrue(contains_marker(open_clues, "CLUE_TAIL_MARKER_UNRESOLVED"))
+        self.assertNotIn(resolve_cid, ids_of_queue(open_clues))
+        self.assertFalse(contains_marker(open_clues, "CLUE_TO_RESOLVE_MARKER"))
+
+        # clue list default excludes resolved; --all contains it.
+        clist = self.clue_list(course=c)["clues"]
+        self.assertEqual(len(clist), 13)
+        self.assertNotIn(resolve_cid, ids_of_queue(clist))
+        call = self.clue_list("--all", course=c)["clues"]
+        self.assertEqual(len(call), 14)
+        resolved_entry = next(x for x in call if norm_id(x) == resolve_cid)
+        self.assertTrue(resolved_entry.get("resolved"))
+        self.assertIn("已学完该章并核销", json_text(resolved_entry))
+
+        # course show --json and text return complete untruncated course.
+        cs = self.course_show(course=c)["course"]
+        self.assertEqual(cs["name"], "规模课程 408")
+        self.assertEqual(cs["exam_notes"], notes)
+        self.assertEqual(cs["preferences"], prefs)
+        self.assertEqual(cs["plan_md"], plan)
+        self.assertIn("updated_at", cs)
+        ctext = self.ok("course", "show", course=c).stdout
+        self.assertIn("EXAM_NOTES_TAIL_MARKER_ZZZ", ctext)
+        self.assertIn("PLAN_TAIL_MARKER_YYY", ctext)
+        for pref in prefs:
+            self.assertIn(pref, ctext)
+
+        # status text still exits 0 with pure-readable output.
+        st_text = self.ok("status", course=c).stdout
+        self.assertIn("规模课程 408", st_text)
