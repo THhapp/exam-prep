@@ -13,7 +13,7 @@ description: >-
 
 面向闭卷理解、推导与计算类课程考试拿分。把考试要求转成可独立验证的考点与轮次预安排，通过闭卷作答、逐问评阅与错题渐进滚动复测，回答考什么、练过什么、掌握到什么程度、接下来练什么。一门课对应一个独立课程目录与独立数据库。
 
-下文以 `prep` 简写 `python "<SKILL_DIR>/scripts/prep.py" --dir "<COURSE_DIR>"`（`--dir` 省略时默认当前目录）。JSON 输入用 `--file <path>` 或 `--stdin` 二选一；字段白名单与可串行样例走 `prep guide <init|practice|grade>` 获取。
+下文以 `prep` 简写 `python "<SKILL_DIR>/scripts/prep.py" --dir "<COURSE_DIR>"`（`--dir` 省略时默认当前目录）。JSON 输入用 `--file <path>` 或 `--stdin` 二选一；字段白名单、主流程样例与独立操作示例走 `prep guide <init|practice|grade>` 获取。
 
 ## 核心底线（硬约束）
 
@@ -26,15 +26,15 @@ description: >-
 ## 协作策略与用户偏好（可按实况调整）
 
 - **默认先确认再推进**：首次建库默认经停顿 1（核清材料与考情）与停顿 2（建出考点表后共商范围、轮次预安排与是否需要按天计划）再开练；仅当学习者明确授权跳过确认自主推进时，才直接落盘开练并简述采用假设与不确定性（区分“不看课件直接做题”与“授权跳过确认”）。中途遇边界、节奏或计划偏离时，同样先提建议再调整。
-- **持久化用户偏好**：跨轮题量、呈现与节奏偏好先从 `prep course show --json` 读取 `course.preferences`，合并更新后用 `prep course set` 整组替换（≤8 条、单条 1–60 字且非空白；超限时保留原组请学习者取舍）。偏好只留在库内供内部遵守，不写入 `备考纲要.md`；不写入能力/人格标签，不改变闭卷验收底线，也不写入会导致整轮纯复测的笼统规则。
+- **持久化用户偏好**：跨轮题量、呈现与节奏偏好可先从当次最新的 `prep status --json`（或 `prep course show --json`）读取 `course.preferences`，合并更新后用 `prep course set` 整组替换（≤8 条、单条 1–60 字且非空白；超限时保留原组请学习者取舍）。偏好只留在库内供内部遵守，不写入 `备考纲要.md`；不写入能力/人格标签，不改变闭卷验收底线，也不写入会导致整轮纯复测的笼统规则。
 
 ## 接手第一步
 
-每次接手先执行 `prep status`，按返回值分流：
+每次接手先查 `prep status`（已知要出题、调计划或复盘时直接用 `prep status --json`；同一轮内复用最新回执，仅在缺信息或状态已变化时补查），按返回值分流：
 
-- 未初始化（`--json` 中 `initialized: false`）→ 进入阶段 1，按 `references/scope-and-plan.md` 先做材料轻分诊与停顿确认，默认收到确认后再建库与出题。
-- 存在 `待批改` 轮次 → 用 `prep round show <id> --for-grade` 取回冻结卷面，按学习者意图重述公开题面（不泄露标答）或收卷批改；已有待批改卷时不发布第二份。
-- 需要完整 `roadmap`、按章筛选或未截断队列/线索时补读 `prep status --json`（加 `--chapter "<完整章名>"` 同步筛选覆盖、队列、线索与涉及该章的 `roadmap` 轮次）；若 `has_study_plan_file` 为 `true` 且本次涉及出题或调计划，一并读取根目录 `复习计划.md`。
+- 未初始化（`initialized: false`）→ 进入阶段 1，按 `references/scope-and-plan.md` 做材料轻分诊与默认停顿确认（获明确授权跳过确认时，简述假设后自主落盘开练）。
+- 存在 `待批改` 轮次 → 用 `prep round show <id> --for-grade` 取回冻结卷面，按学习者意图重述公开题面（不泄露标答，勿转发回执）或收卷批改；已有待批改卷时不发布第二份。
+- 按章查看时给 `status --json` 加 `--chapter "<完整章名>"`（同步筛选覆盖、队列、线索与涉及该章的 `roadmap` 轮次）；若 `has_study_plan_file` 为 `true` 且本次涉及出题或调计划，一并读取根目录 `复习计划.md`。
 
 ## 阶段路由
 
@@ -51,7 +51,7 @@ description: >-
 
 | 入口 | 常用写法与职责 |
 | --- | --- |
-| `guide` | `prep guide [init\|practice\|grade] [--json]`：取白名单字段与可串行 JSON 样例 |
+| `guide` | `prep guide [init\|practice\|grade] [--json]`：取白名单字段、主流程样例与独立操作示例 |
 | `init` | `prep init --name <课程名> [--exam-date YYYY-MM-DD]`：初始化课程库 |
 | `course` | `prep course show [--json]`、`prep course set`（`--file` 或 `--stdin`）：课程名、考试日期、考情、轮次纲要 `roadmap`、偏好 |
 | `point` | `prep point` 下辖 `import` / `list [--ids 1,2]` / `update` / `split` / `delete`：考点目录与调整 |
@@ -61,4 +61,4 @@ description: >-
 | `sync` | `prep sync [--all-views]`：只读重建 `练习.html`、`考点.md`（有有效点或已存在时）、`备考纲要.md`（有内容或已存在时）；`--all-views` 同时重建全部已批历史页，不触碰 `复习计划.md`、自定义笔记与 `views/mistakes.html` |
 | `export` | `prep export` 下辖 `points` / `outline` / `feedback` / `mistakes`：导出材料 |
 
-参数与载荷细节走 `prep guide <phase>`。报错明确已建库或已提交时，绝不重复提交写命令，排除占用后按报错提示只重建派生文件（页面用 `prep round show --html` 或 `prep round show <id> --html`，Markdown 或整套派生文件用 `prep sync`），并用 `prep status --json` 核对；未提交的校验错误按提示修正输入。
+参数与载荷细节走 `prep guide <phase>`。写命令报错且提交状态不明时，先查库核实（初始化用 `prep status --json`，已批或改判用 `prep round show <id> --for-grade`）；确认已提交时绝不重复提交写命令，修复模板或文件占用后按报错提示只做只读重建（页面用 `prep round show [<id>] --html`，Markdown 或整套派生文件用 `prep sync`）；未提交的校验错误按提示修正输入。

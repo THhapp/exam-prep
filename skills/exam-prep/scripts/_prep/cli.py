@@ -34,8 +34,8 @@ BOOL = {"action": "store_true"}
 
 def add_io(p):
     g = p.add_mutually_exclusive_group(required=False)
-    g.add_argument("--file")
-    g.add_argument("--stdin", action="store_true")
+    g.add_argument("--file", help="从 UTF-8 JSON 文件读取输入（与 --stdin 二选一）")
+    g.add_argument("--stdin", action="store_true", help="从标准输入读取 UTF-8 JSON（与 --file 二选一）")
 
 
 def _leaf(parent, sp_name, func, pos=(), io=False, **opts):
@@ -91,7 +91,12 @@ def build_parser():
     _leaf(export, "points", cmd_export, out={})
     _leaf(export, "outline", cmd_export, out={})
     _leaf(export, "feedback", cmd_export, round={"required": True}, out={})
-    _leaf(export, "mistakes", cmd_export, all=BOOL, html=BOOL, out={})
+    mistakes = export.add_parser("mistakes")
+    mistakes.add_argument("--all", action="store_true")
+    mix = mistakes.add_mutually_exclusive_group()
+    mix.add_argument("--html", action="store_true")
+    mix.add_argument("--out")
+    mistakes.set_defaults(func=cmd_export)
     return parser
 
 

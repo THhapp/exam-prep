@@ -3,11 +3,12 @@ import json
 import sqlite3
 
 from .derive import derive_all, last_error_for, point_view, recent_questions_for
-from .render import _write_or_raise, render_root_html
+from .render import render_root_html, write_page
 from .reports import post_commit_sync
 from .store import (
     DDL,
     SCOPES,
+    PageError,
     active_round_refs,
     as_choice,
     as_text,
@@ -45,19 +46,29 @@ def init_course(args):
     paths["views"].mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(paths["db"]))
     conn.row_factory = sqlite3.Row
+    page = None
     try:
         conn.executescript(DDL)
         conn.execute("PRAGMA user_version = 4")
         conn.execute("INSERT INTO course(id, name, exam_date, updated_at) VALUES (1, ?, ?, ?)",
                      (name, exam_date, now_utc()))
         conn.commit()
-        page = render_root_html(conn, paths)
+        try:
+            page = render_root_html(conn, paths)
+        except (OSError, ValueError) as exc:
+            raise PageError(
+                f"课程库已创建，但练习页生成失败（{exc}）。修复后请执行 `prep round show --html` "
+                "重建根页，不要重复运行 init。"
+            ) from None
     finally:
         conn.close()
     try:
-        _write_or_raise(paths["root_page"], page, "写入根页")
-    except ValueError as exc:
-        raise ValueError(f"init 已创建数据库，但{exc}。请执行 `prep round show --html` 重建根页；不要重复运行 init。")
+        write_page(paths["root_page"], page)
+    except (OSError, ValueError) as exc:
+        raise PageError(
+            f"课程库已创建，但练习页写入失败（{exc}）。修复后请执行 `prep round show --html` "
+            "重建根页，不要重复运行 init。"
+        ) from None
     print(json.dumps({"ok": True, "db": "_agent/prep/prep.db",
                       "course": {"name": name, "exam_date": exam_date}}, ensure_ascii=False))
     return 0
