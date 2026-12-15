@@ -16,7 +16,7 @@ exam-prep 是一个用于闭卷考试前集中练习的自包含 [Agent Skill](s
 
 - `SKILL.md`：技能入口，写明默认标准、数据边界与阶段路由；
 - `references/`：四份按阶段读取的规程（范围与计划、出题与验算、批改与改判、考后复盘）；
-- `scripts/prep.py`：单文件纯 Python 标准库引擎，负责账本、进度状态与页面生成；
+- `scripts/prep.py` 与 `scripts/_prep/`：纯 Python 标准库引擎，无需安装，负责账本、进度状态与页面生成；
 - `scripts/practice.html` 与 `scripts/vendor/`：离线全内联的试卷与评阅页模板，公式渲染无需联网。
 
 准备一个能读取本地文件、执行命令的 Agent 和 Python 3.11 及以上版本，然后：
